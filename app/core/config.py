@@ -1,8 +1,11 @@
 
 import ipaddress
+import math
+import urllib.parse
 from typing import Any
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+import redis.connection
 
 
 class Settings(BaseSettings):
@@ -27,6 +30,18 @@ class Settings(BaseSettings):
     DB_POOL_TIMEOUT_SECONDS: float = 15.0
     DB_POOL_RECYCLE_SECONDS: int = 1800  # Default 30m; deployment-configurable
     DB_POOL_PRE_PING: bool = True
+
+    # Redis Connection Settings
+    REDIS_URL: str = "redis://localhost:6379/0"
+    # Maximum connections in the Redis connection pool per individual worker process.
+    # In a 4-worker Uvicorn deployment (uvicorn --workers 4), each worker maintains
+    # its own isolated pool, resulting in up to 80 total configured connections (4 x 20)
+    # to the Redis 7 server.
+    REDIS_MAX_CONNECTIONS: int = 20
+    REDIS_SOCKET_TIMEOUT_SECONDS: float = 2.0
+    REDIS_CONNECT_TIMEOUT_SECONDS: float = 2.0
+    REDIS_SOCKET_KEEPALIVE: bool = True
+    REDIS_HEALTH_TIMEOUT_SECONDS: float = 1.0
 
     # Scan Concurrency Admission Settings
     SCAN_MAX_CONCURRENCY: int = 10
@@ -119,6 +134,88 @@ class Settings(BaseSettings):
             raise ValueError(
                 "GEMINI_REQUEST_TIMEOUT_MS must be a positive integer (milliseconds)"
             )
+        return v
+
+    @field_validator("REDIS_URL")
+    @classmethod
+    def validate_redis_url(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean:
+            raise ValueError("REDIS_URL cannot be empty or whitespace")
+
+        parsed = urllib.parse.urlparse(clean)
+        if parsed.scheme not in ("redis", "rediss", "unix"):
+            raise ValueError("REDIS_URL must start with 'redis://', 'rediss://', or 'unix://'")
+
+        if parsed.scheme in ("redis", "rediss"):
+            if not parsed.hostname:
+                raise ValueError("REDIS_URL must specify a valid hostname")
+            try:
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"REDIS_URL contains an invalid port specification: {exc}") from None
+            if port is not None and not (1 <= port <= 65535):
+                raise ValueError(f"REDIS_URL port {port} is out of valid range (1-65535)")
+        elif parsed.scheme == "unix":
+            query_dict = urllib.parse.parse_qs(parsed.query)
+            socket_path = parsed.path or query_dict.get("path", [None])[0]
+            if not socket_path or socket_path == "/":
+                raise ValueError("REDIS_URL with unix:// scheme must specify a socket path")
+
+        try:
+            redis.connection.parse_url(clean)
+        except Exception as exc:
+            raise ValueError(f"Invalid REDIS_URL configuration: {type(exc).__name__}") from None
+
+        return clean
+
+    @field_validator("REDIS_MAX_CONNECTIONS", mode="before")
+    @classmethod
+    def validate_redis_max_connections(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("REDIS_MAX_CONNECTIONS must be an integer, not a boolean")
+        if isinstance(v, str):
+            try:
+                int_val = int(v.strip())
+            except ValueError:
+                raise ValueError("REDIS_MAX_CONNECTIONS must be an integer")
+            if int_val < 1:
+                raise ValueError("REDIS_MAX_CONNECTIONS must be at least 1")
+            return int_val
+        if isinstance(v, int):
+            if v < 1:
+                raise ValueError("REDIS_MAX_CONNECTIONS must be at least 1")
+            return v
+        raise ValueError("REDIS_MAX_CONNECTIONS must be an integer")
+
+    @field_validator(
+        "REDIS_SOCKET_TIMEOUT_SECONDS",
+        "REDIS_CONNECT_TIMEOUT_SECONDS",
+        "REDIS_HEALTH_TIMEOUT_SECONDS",
+        mode="before",
+    )
+    @classmethod
+    def reject_boolean_timeouts(cls, v: Any) -> Any:
+        """
+        Rejects boolean values prior to Pydantic coercing them to 1.0 or 0.0.
+        """
+        if isinstance(v, bool):
+            raise ValueError("Redis timeout cannot be a boolean value")
+        return v
+
+    @field_validator(
+        "REDIS_SOCKET_TIMEOUT_SECONDS",
+        "REDIS_CONNECT_TIMEOUT_SECONDS",
+        "REDIS_HEALTH_TIMEOUT_SECONDS",
+        mode="after",
+    )
+    @classmethod
+    def validate_positive_finite_timeout(cls, v: float) -> float:
+        """
+        Ensures parsed float is strictly positive and finite (rejecting NaN, +inf, -inf, <= 0).
+        """
+        if not math.isfinite(v) or v <= 0.0:
+            raise ValueError("Redis timeout must be a strictly positive, finite number (> 0)")
         return v
 
     model_config = SettingsConfigDict(

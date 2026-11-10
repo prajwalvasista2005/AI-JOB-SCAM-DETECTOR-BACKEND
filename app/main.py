@@ -1,9 +1,11 @@
 import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from typing import Any
+from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
+from app.core.redis import check_redis_health, close_redis_pool, get_redis_client, init_redis_pool
 from app.routers import auth, scan, user
 
 
@@ -11,9 +13,22 @@ from app.routers import auth, scan, user
 async def lifespan(app: FastAPI):
     # Startup: Initialize scan concurrency semaphore bound to this event loop
     app.state.scan_semaphore = asyncio.Semaphore(settings.SCAN_MAX_CONCURRENCY)
+
+    # Startup: Initialize async Redis connection pool and client
+    pool, redis_client = init_redis_pool()
+    app.state.redis_pool = pool
+    app.state.redis_client = redis_client
+
     try:
         yield
     finally:
+        # Shutdown: Gracefully disconnect Redis pool
+        redis_client = getattr(app.state, "redis_client", None)
+        redis_pool = getattr(app.state, "redis_pool", None)
+        await close_redis_pool(redis_pool, redis_client)
+        app.state.redis_client = None
+        app.state.redis_pool = None
+
         # Shutdown: Explicitly clear reference to prevent cross-loop reuse
         app.state.scan_semaphore = None
 
@@ -39,6 +54,19 @@ async def health_check() -> dict[str, str]:
     Executes directly on the asyncio event loop without consuming an AnyIO threadpool token.
     """
     return {"status": "Healthy"}
+
+
+@app.get("/health/redis", tags=["Health"])
+async def redis_health_check(request: Request, response: Response) -> dict[str, Any]:
+    """
+    Asynchronous connectivity probe specifically for the Redis infrastructure.
+    Returns HTTP 200 when healthy, HTTP 503 when Redis is unavailable or times out.
+    """
+    client = get_redis_client(request)
+    probe_result = await check_redis_health(client)
+    if probe_result.get("status") != "healthy":
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return probe_result
 
 
 app.include_router(auth.router)

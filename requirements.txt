@@ -17,6 +17,9 @@ psycopg-binary==3.3.5
 Mako==1.4.1
 MarkupSafe==3.0.3
 
+# Redis & Caching
+redis==5.2.1
+
 # Data Validation & Settings
 pydantic==2.13.5
 pydantic-settings==2.15.0
