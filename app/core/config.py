@@ -3,7 +3,7 @@ import ipaddress
 import math
 import urllib.parse
 from typing import Any
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import redis.connection
 
@@ -48,12 +48,25 @@ class Settings(BaseSettings):
     SCAN_CONCURRENCY_TIMEOUT_SECONDS: float = 5.0
 
     # Rate Limiting Settings
+    LOGIN_RATE_LIMIT_MAX_REQUESTS: int = 5
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 60
     REGISTER_RATE_LIMIT_MAX_REQUESTS: int = 5
     REGISTER_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    USER_ME_RATE_LIMIT_MAX_REQUESTS: int = 60
+    USER_ME_RATE_LIMIT_WINDOW_SECONDS: int = 60
     SCAN_RATE_LIMIT_MAX_REQUESTS: int = 10
     SCAN_RATE_LIMIT_WINDOW_SECONDS: int = 60
     SCAN_HISTORY_RATE_LIMIT_MAX_REQUESTS: int = 30
     SCAN_HISTORY_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    SCAN_DETAIL_RATE_LIMIT_MAX_REQUESTS: int = 60
+    SCAN_DETAIL_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    SCAN_DELETE_RATE_LIMIT_MAX_REQUESTS: int = 30
+    SCAN_DELETE_RATE_LIMIT_WINDOW_SECONDS: int = 60
+
+    # Distributed Redis Rate Limiting Settings
+    ENVIRONMENT: str = "development"
+    RATE_LIMIT_REDIS_ENABLED: bool = False
+    RATE_LIMIT_HMAC_SECRET: str = ""
 
     # Configurable allowed origins for CORS
     CORS_ORIGINS: list[str] = [
@@ -217,6 +230,39 @@ class Settings(BaseSettings):
         if not math.isfinite(v) or v <= 0.0:
             raise ValueError("Redis timeout must be a strictly positive, finite number (> 0)")
         return v
+
+    @model_validator(mode="after")
+    def validate_rate_limit_hmac_secret(self) -> "Settings":
+        """
+        Validates HMAC secret and environment constraints for distributed rate limiting.
+        Requires >= 32 UTF-8 bytes of non-whitespace secret material (after trimming
+        surrounding whitespace) when Redis rate limiting is enabled.
+        In production environments (ENVIRONMENT normalized to 'production' or 'prod'),
+        requires RATE_LIMIT_REDIS_ENABLED=True to prevent accidental worker-local quotas
+        across multiple Uvicorn workers.
+        Never logs or exposes the secret in exception messages.
+        """
+        normalized_env = self.ENVIRONMENT.strip().lower()
+        if normalized_env in ("production", "prod"):
+            if not self.RATE_LIMIT_REDIS_ENABLED:
+                raise ValueError(
+                    "Production environment requires RATE_LIMIT_REDIS_ENABLED=True with a valid 32-byte "
+                    "RATE_LIMIT_HMAC_SECRET to prevent accidental worker-local quotas across multiple workers."
+                )
+
+        if self.RATE_LIMIT_REDIS_ENABLED:
+            secret = self.RATE_LIMIT_HMAC_SECRET
+            trimmed_secret = secret.strip() if secret else ""
+            if not trimmed_secret:
+                raise ValueError(
+                    "RATE_LIMIT_HMAC_SECRET cannot be empty or whitespace when RATE_LIMIT_REDIS_ENABLED is True"
+                )
+            if len(trimmed_secret.encode("utf-8")) < 32:
+                raise ValueError(
+                    "RATE_LIMIT_HMAC_SECRET must contain at least 32 bytes of secret material "
+                    "(after trimming surrounding whitespace) when RATE_LIMIT_REDIS_ENABLED is True"
+                )
+        return self
 
     model_config = SettingsConfigDict(
         env_file=".env",

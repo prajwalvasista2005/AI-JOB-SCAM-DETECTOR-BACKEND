@@ -5,6 +5,8 @@ from app.core.dependencies import get_current_user, get_db
 from app.core.rate_limit import (
     ScanAdmissionSlot,
     scan_admission_control,
+    scan_delete_rate_limiter,
+    scan_detail_rate_limiter,
     scan_history_rate_limiter,
     scan_rate_limiter,
 )
@@ -81,7 +83,7 @@ def get_user_scans_endpoint(
 def get_scan_by_id_endpoint(
     scan_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(scan_detail_rate_limiter),
 ):
     scan = get_scan_by_id(scan_id=scan_id, user_id=current_user.id, db=db)
     if not scan:
@@ -95,8 +97,9 @@ def get_scan_by_id_endpoint(
 @router.delete("/{scan_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_scan_endpoint(
     scan_id: int,
+    response: Response = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(scan_delete_rate_limiter),
 ):
     success = delete_scan(scan_id=scan_id, user_id=current_user.id, db=db)
     if not success:
@@ -104,4 +107,7 @@ def delete_scan_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scan not found",
         )
+    if response is not None:
+        response.status_code = status.HTTP_204_NO_CONTENT
+        return response
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -10,10 +10,17 @@ import time
 from typing import AsyncGenerator, Callable, Optional
 import weakref
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 
 from app.core.config import settings
 from app.core.dependencies import get_current_user
+from app.core.rate_limit_redis import (
+    DistributedRateLimiter,
+    OutagePolicy,
+    RateLimitResult,
+    generate_identity_digest,
+    generate_rate_limit_key,
+)
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -198,11 +205,11 @@ class SlidingWindowRateLimiter:
         for k in keys_to_delete:
             self._records.pop(k, None)
 
-    def check(self, key: str, limit: int, window_seconds: float) -> None:
+    def check(self, key: str, limit: int, window_seconds: float) -> RateLimitResult:
         """
         Atomically checks if the limit has been reached for the given key in the
-        sliding window. If exceeded, raises HTTP 429 with Retry-After header.
-        Otherwise, records the current timestamp.
+        sliding window. If exceeded, raises HTTP 429 with Retry-After and X-RateLimit headers.
+        Otherwise, records the current timestamp and returns RateLimitResult with active quota.
         """
         now = self._get_time()
         cutoff = now - window_seconds
@@ -225,14 +232,30 @@ class SlidingWindowRateLimiter:
                 earliest = timestamps[0]
                 # Seconds until the earliest request expires from the window
                 retry_after = max(1, math.ceil((earliest + window_seconds) - now))
+                reset_ts = int(math.ceil(time.time() + max(1.0, (earliest + window_seconds) - now)))
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     detail="Rate limit exceeded. Please try again later.",
-                    headers={"Retry-After": str(retry_after)},
+                    headers={
+                        "Retry-After": str(retry_after),
+                        "X-RateLimit-Limit": str(limit),
+                        "X-RateLimit-Remaining": "0",
+                        "X-RateLimit-Reset": str(reset_ts),
+                    },
                 )
 
             # Record this request
             timestamps.append(now)
+            remaining = limit - len(timestamps)
+            earliest = timestamps[0]
+            reset_ts = int(math.ceil(time.time() + max(1.0, (earliest + window_seconds) - now)))
+            return RateLimitResult(
+                allowed=True,
+                limit=limit,
+                remaining=remaining,
+                retry_after=0,
+                reset_timestamp=reset_ts,
+            )
 
     def reset(self) -> None:
         """Clears all in-memory rate-limit state (useful for test isolation)."""
@@ -243,6 +266,13 @@ class SlidingWindowRateLimiter:
 
 # Global limiter instance for application routes
 limiter = SlidingWindowRateLimiter()
+
+# Distributed Redis rate limiter coordinator
+distributed_limiter = DistributedRateLimiter(
+    local_limiter=limiter,
+    secret_getter=lambda: settings.RATE_LIMIT_HMAC_SECRET,
+    enabled_getter=lambda: settings.RATE_LIMIT_REDIS_ENABLED,
+)
 
 
 IPV4_WITH_PORT_RE = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):\d+$")
@@ -332,55 +362,166 @@ def get_client_ip(request: Request) -> str:
     return direct_ip
 
 
-def login_rate_limiter(request: Request) -> None:
+async def login_rate_limiter(
+    request: Request,
+    response: Response,
+) -> None:
     """
     Dependency enforcing 5 login requests per 60 seconds per client IP.
     Runs before credential verification and database lookups.
+    Uses Redis-backed distributed limiter with process-local fallback.
     """
     client_ip = get_client_ip(request)
-    limiter.check(f"login:ip:{client_ip}", limit=5, window_seconds=60.0)
-
-
-def register_rate_limiter(request: Request) -> None:
-    """
-    Dependency enforcing 5 user registration requests per 60 seconds per client IP.
-    Runs before credential hashing (bcrypt) and database lookups.
-    """
-    client_ip = get_client_ip(request)
-    limiter.check(
-        f"register:ip:{client_ip}",
-        limit=settings.REGISTER_RATE_LIMIT_MAX_REQUESTS,
-        window_seconds=float(settings.REGISTER_RATE_LIMIT_WINDOW_SECONDS),
+    await distributed_limiter.check(
+        request=request,
+        policy="login",
+        identity_type="ip",
+        identity_val=client_ip,
+        limit=settings.LOGIN_RATE_LIMIT_MAX_REQUESTS,
+        window_seconds=float(settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS),
+        outage_policy=OutagePolicy.FALLBACK_LOCAL,
+        local_key=f"login:ip:{client_ip}",
+        response=response,
     )
 
 
-def scan_rate_limiter(
+async def register_rate_limiter(
+    request: Request,
+    response: Response,
+) -> None:
+    """
+    Dependency enforcing 5 user registration requests per 60 seconds per client IP.
+    Runs before credential hashing (bcrypt) and database lookups.
+    Uses Redis-backed distributed limiter with process-local fallback.
+    """
+    client_ip = get_client_ip(request)
+    await distributed_limiter.check(
+        request=request,
+        policy="register",
+        identity_type="ip",
+        identity_val=client_ip,
+        limit=settings.REGISTER_RATE_LIMIT_MAX_REQUESTS,
+        window_seconds=float(settings.REGISTER_RATE_LIMIT_WINDOW_SECONDS),
+        outage_policy=OutagePolicy.FALLBACK_LOCAL,
+        local_key=f"register:ip:{client_ip}",
+        response=response,
+    )
+
+
+async def scan_rate_limiter(
+    request: Request,
+    response: Response,
     current_user: User = Depends(get_current_user),
 ) -> User:
     """
     Dependency enforcing 10 scan requests per 60 seconds per authenticated user ID.
     Resolves user from JWT first (unauthenticated requests fail with 401 without
     consuming quota). Runs before scan creation, rule evaluation, or Gemini calls.
+    Uses Redis-backed distributed limiter with process-local fallback.
     """
-    limiter.check(
-        f"scan:user:{current_user.id}",
+    await distributed_limiter.check(
+        request=request,
+        policy="scan",
+        identity_type="user",
+        identity_val=current_user.id,
         limit=settings.SCAN_RATE_LIMIT_MAX_REQUESTS,
         window_seconds=float(settings.SCAN_RATE_LIMIT_WINDOW_SECONDS),
+        outage_policy=OutagePolicy.FALLBACK_LOCAL,
+        local_key=f"scan:user:{current_user.id}",
+        response=response,
     )
     return current_user
 
 
-def scan_history_rate_limiter(
+async def scan_history_rate_limiter(
+    request: Request,
+    response: Response,
     current_user: User = Depends(get_current_user),
 ) -> User:
     """
     Dependency enforcing 30 scan history requests per 60 seconds per authenticated user ID.
     Resolves user from JWT first (unauthenticated requests fail with 401 without
     consuming quota). Runs before scan history queries.
+    Uses Redis-backed distributed limiter with fail-open outage policy.
     """
-    limiter.check(
-        f"scan_history:user:{current_user.id}",
+    await distributed_limiter.check(
+        request=request,
+        policy="scan_history",
+        identity_type="user",
+        identity_val=current_user.id,
         limit=settings.SCAN_HISTORY_RATE_LIMIT_MAX_REQUESTS,
         window_seconds=float(settings.SCAN_HISTORY_RATE_LIMIT_WINDOW_SECONDS),
+        outage_policy=OutagePolicy.FAIL_OPEN,
+        local_key=f"scan_history:user:{current_user.id}",
+        response=response,
+    )
+    return current_user
+
+
+async def user_me_rate_limiter(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """
+    Dependency enforcing 60 user profile requests per 60 seconds per authenticated user ID.
+    Uses Redis-backed distributed limiter with fail-open outage policy.
+    """
+    await distributed_limiter.check(
+        request=request,
+        policy="user_me",
+        identity_type="user",
+        identity_val=current_user.id,
+        limit=settings.USER_ME_RATE_LIMIT_MAX_REQUESTS,
+        window_seconds=float(settings.USER_ME_RATE_LIMIT_WINDOW_SECONDS),
+        outage_policy=OutagePolicy.FAIL_OPEN,
+        local_key=f"user_me:user:{current_user.id}",
+        response=response,
+    )
+    return current_user
+
+
+async def scan_detail_rate_limiter(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """
+    Dependency enforcing 60 scan detail requests per 60 seconds per authenticated user ID.
+    Uses Redis-backed distributed limiter with fail-open outage policy.
+    """
+    await distributed_limiter.check(
+        request=request,
+        policy="scan_detail",
+        identity_type="user",
+        identity_val=current_user.id,
+        limit=settings.SCAN_DETAIL_RATE_LIMIT_MAX_REQUESTS,
+        window_seconds=float(settings.SCAN_DETAIL_RATE_LIMIT_WINDOW_SECONDS),
+        outage_policy=OutagePolicy.FAIL_OPEN,
+        local_key=f"scan_detail:user:{current_user.id}",
+        response=response,
+    )
+    return current_user
+
+
+async def scan_delete_rate_limiter(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """
+    Dependency enforcing 30 scan deletion requests per 60 seconds per authenticated user ID.
+    Uses Redis-backed distributed limiter with process-local fallback.
+    """
+    await distributed_limiter.check(
+        request=request,
+        policy="scan_delete",
+        identity_type="user",
+        identity_val=current_user.id,
+        limit=settings.SCAN_DELETE_RATE_LIMIT_MAX_REQUESTS,
+        window_seconds=float(settings.SCAN_DELETE_RATE_LIMIT_WINDOW_SECONDS),
+        outage_policy=OutagePolicy.FALLBACK_LOCAL,
+        local_key=f"scan_delete:user:{current_user.id}",
+        response=response,
     )
     return current_user
