@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     # Scan Concurrency Admission Settings
     SCAN_MAX_CONCURRENCY: int = 10
     SCAN_CONCURRENCY_TIMEOUT_SECONDS: float = 5.0
+    SCAN_CONCURRENCY_REDIS_ENABLED: bool = False
+    SCAN_CONCURRENCY_REDIS_KEY: str = "scan:concurrency:leases"
+    SCAN_LEASE_TTL_SECONDS: float = 30.0
+    SCAN_LEASE_RENEWAL_INTERVAL_SECONDS: float = 10.0
 
     # Rate Limiting Settings
     LOGIN_RATE_LIMIT_MAX_REQUESTS: int = 5
@@ -205,6 +209,9 @@ class Settings(BaseSettings):
         "REDIS_SOCKET_TIMEOUT_SECONDS",
         "REDIS_CONNECT_TIMEOUT_SECONDS",
         "REDIS_HEALTH_TIMEOUT_SECONDS",
+        "SCAN_LEASE_TTL_SECONDS",
+        "SCAN_LEASE_RENEWAL_INTERVAL_SECONDS",
+        "SCAN_CONCURRENCY_TIMEOUT_SECONDS",
         mode="before",
     )
     @classmethod
@@ -213,13 +220,15 @@ class Settings(BaseSettings):
         Rejects boolean values prior to Pydantic coercing them to 1.0 or 0.0.
         """
         if isinstance(v, bool):
-            raise ValueError("Redis timeout cannot be a boolean value")
+            raise ValueError("Timeout / lease duration cannot be a boolean value")
         return v
 
     @field_validator(
         "REDIS_SOCKET_TIMEOUT_SECONDS",
         "REDIS_CONNECT_TIMEOUT_SECONDS",
         "REDIS_HEALTH_TIMEOUT_SECONDS",
+        "SCAN_LEASE_TTL_SECONDS",
+        "SCAN_LEASE_RENEWAL_INTERVAL_SECONDS",
         mode="after",
     )
     @classmethod
@@ -228,8 +237,75 @@ class Settings(BaseSettings):
         Ensures parsed float is strictly positive and finite (rejecting NaN, +inf, -inf, <= 0).
         """
         if not math.isfinite(v) or v <= 0.0:
-            raise ValueError("Redis timeout must be a strictly positive, finite number (> 0)")
+            raise ValueError("Timeout / lease duration must be a strictly positive, finite number (> 0)")
         return v
+
+    @field_validator("SCAN_CONCURRENCY_TIMEOUT_SECONDS", mode="after")
+    @classmethod
+    def validate_scan_concurrency_timeout(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError("SCAN_CONCURRENCY_TIMEOUT_SECONDS must be a non-negative, finite number (>= 0)")
+        return v
+
+    @field_validator("SCAN_MAX_CONCURRENCY", mode="before")
+    @classmethod
+    def validate_scan_max_concurrency(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("SCAN_MAX_CONCURRENCY must be an integer, not a boolean")
+        if isinstance(v, str):
+            try:
+                int_val = int(v.strip())
+            except ValueError:
+                raise ValueError("SCAN_MAX_CONCURRENCY must be an integer")
+            if int_val < 1:
+                raise ValueError("SCAN_MAX_CONCURRENCY must be at least 1")
+            return int_val
+        if isinstance(v, int):
+            if v < 1:
+                raise ValueError("SCAN_MAX_CONCURRENCY must be at least 1")
+            return v
+        raise ValueError("SCAN_MAX_CONCURRENCY must be an integer")
+
+    @field_validator("SCAN_CONCURRENCY_REDIS_KEY")
+    @classmethod
+    def validate_scan_concurrency_redis_key(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean:
+            raise ValueError("SCAN_CONCURRENCY_REDIS_KEY cannot be empty or whitespace")
+        return clean
+
+    @model_validator(mode="after")
+    def validate_scan_concurrency_settings(self) -> "Settings":
+        """
+        Validates lease-renewal timing safety margin and production distributed enforcement:
+        1. SCAN_LEASE_TTL_SECONDS >= 2 * SCAN_LEASE_RENEWAL_INTERVAL_SECONDS
+           + REDIS_CONNECT_TIMEOUT_SECONDS + REDIS_SOCKET_TIMEOUT_SECONDS
+        2. Production environments forbid explicit SCAN_CONCURRENCY_REDIS_ENABLED=False
+           and default omitted SCAN_CONCURRENCY_REDIS_ENABLED to True.
+        """
+        min_ttl = (
+            2.0 * self.SCAN_LEASE_RENEWAL_INTERVAL_SECONDS
+            + self.REDIS_CONNECT_TIMEOUT_SECONDS
+            + self.REDIS_SOCKET_TIMEOUT_SECONDS
+        )
+        if self.SCAN_LEASE_TTL_SECONDS < min_ttl:
+            raise ValueError(
+                f"SCAN_LEASE_TTL_SECONDS ({self.SCAN_LEASE_TTL_SECONDS}) must be >= "
+                f"2 * SCAN_LEASE_RENEWAL_INTERVAL_SECONDS + REDIS_CONNECT_TIMEOUT_SECONDS + "
+                f"REDIS_SOCKET_TIMEOUT_SECONDS ({min_ttl})"
+            )
+
+        normalized_env = self.ENVIRONMENT.strip().lower()
+        if normalized_env in ("production", "prod"):
+            if "SCAN_CONCURRENCY_REDIS_ENABLED" in self.model_fields_set:
+                if not self.SCAN_CONCURRENCY_REDIS_ENABLED:
+                    raise ValueError(
+                        "Production environment requires SCAN_CONCURRENCY_REDIS_ENABLED=True "
+                        "to enforce global scan concurrency across multiple workers."
+                    )
+            else:
+                self.SCAN_CONCURRENCY_REDIS_ENABLED = True
+        return self
 
     @model_validator(mode="after")
     def validate_rate_limit_hmac_secret(self) -> "Settings":

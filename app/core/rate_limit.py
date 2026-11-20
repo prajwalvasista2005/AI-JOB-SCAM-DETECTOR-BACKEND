@@ -1,13 +1,12 @@
 import asyncio
 from collections import defaultdict, deque
-import enum
 import ipaddress
 import logging
 import math
 import re
 import threading
 import time
-from typing import AsyncGenerator, Callable, Optional
+from typing import AsyncGenerator, Callable, Optional, Union
 import weakref
 
 from fastapi import Depends, HTTPException, Request, Response, status
@@ -20,6 +19,13 @@ from app.core.rate_limit_redis import (
     RateLimitResult,
     generate_identity_digest,
     generate_rate_limit_key,
+)
+from app.core.scan_concurrency_redis import (
+    LeaseSaturatedError,
+    RedisConcurrencyOutageError,
+    RedisScanAdmissionSlot,
+    SlotState,
+    enter_redis_scan_slot,
 )
 from app.models.user import User
 
@@ -52,12 +58,6 @@ def get_scan_semaphore(request: Optional[Request] = None) -> asyncio.Semaphore:
             sem = asyncio.Semaphore(settings.SCAN_MAX_CONCURRENCY)
             _fallback_semaphores[current_loop] = sem
         return sem
-
-
-class SlotState(enum.Enum):
-    DEPENDENCY_OWNED = 0
-    WORKER_ACCEPTED = 1
-    RELEASED = 2
 
 
 class ScanAdmissionSlot:
@@ -118,54 +118,6 @@ class ScanAdmissionSlot:
     def state(self) -> SlotState:
         with self._lock:
             return self._state
-
-
-async def scan_admission_control(request: Request) -> AsyncGenerator[ScanAdmissionSlot, None]:
-    """
-    Asynchronous admission control dependency for POST /scan/.
-    Executes on the event loop before thread allocation.
-    Rejects excess scans with HTTP 503 without consuming an AnyIO thread token.
-    Propagates asyncio.CancelledError cleanly without converting cancellation to HTTP 503.
-    """
-    loop = asyncio.get_running_loop()
-    sem = get_scan_semaphore(request)
-    timeout = settings.SCAN_CONCURRENCY_TIMEOUT_SECONDS
-
-    acquired = False
-    slot: Optional[ScanAdmissionSlot] = None
-
-    if timeout > 0:
-        try:
-            await asyncio.wait_for(sem.acquire(), timeout=timeout)
-            acquired = True
-        except asyncio.TimeoutError:
-            pass
-        # asyncio.CancelledError is NOT caught; it propagates cleanly
-    else:
-        if not sem.locked():
-            await sem.acquire()
-            acquired = True
-
-    if not acquired:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Scan processing capacity is temporarily saturated. Please retry shortly.",
-            headers={"Retry-After": "5"},
-        )
-
-    try:
-        slot = ScanAdmissionSlot(loop, sem)
-        request.state.scan_admission_slot = slot
-        yield slot
-    finally:
-        if slot is not None:
-            slot.release_from_dependency()
-        elif acquired:
-            try:
-                if not loop.is_closed():
-                    loop.call_soon_threadsafe(sem.release)
-            except RuntimeError:
-                pass
 
 
 class SlidingWindowRateLimiter:
@@ -431,6 +383,77 @@ async def scan_rate_limiter(
         response=response,
     )
     return current_user
+
+
+async def scan_admission_control(
+    request: Request,
+    _rate_limited_user: User = Depends(scan_rate_limiter),
+) -> AsyncGenerator[Union[ScanAdmissionSlot, RedisScanAdmissionSlot], None]:
+    """
+    Asynchronous admission control dependency for POST /scan/.
+    Runs AFTER authentication and per-user rate limiting (Depends(scan_rate_limiter)).
+    - When SCAN_CONCURRENCY_REDIS_ENABLED is True: acquires a cluster-wide Redis lease
+      and fails closed (HTTP 503) on saturation, outage, or acquire timeout.
+    - When SCAN_CONCURRENCY_REDIS_ENABLED is False: uses the event-loop-bound local semaphore.
+    Propagates asyncio.CancelledError cleanly without converting cancellation to HTTP 503.
+    """
+    if settings.SCAN_CONCURRENCY_REDIS_ENABLED:
+        redis_slot: Optional[RedisScanAdmissionSlot] = None
+        try:
+            try:
+                redis_slot = await enter_redis_scan_slot(request=request)
+            except (LeaseSaturatedError, RedisConcurrencyOutageError):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Scan processing capacity is temporarily saturated. Please retry shortly.",
+                    headers={"Retry-After": "5"},
+                )
+            request.state.scan_admission_slot = redis_slot
+            yield redis_slot
+        finally:
+            if redis_slot is not None:
+                await redis_slot.aclose_and_cleanup()
+        return
+
+    loop = asyncio.get_running_loop()
+    sem = get_scan_semaphore(request)
+    timeout = settings.SCAN_CONCURRENCY_TIMEOUT_SECONDS
+
+    acquired = False
+    slot: Optional[ScanAdmissionSlot] = None
+
+    if timeout > 0:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=timeout)
+            acquired = True
+        except asyncio.TimeoutError:
+            pass
+        # asyncio.CancelledError is NOT caught; it propagates cleanly
+    else:
+        if not sem.locked():
+            await sem.acquire()
+            acquired = True
+
+    if not acquired:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Scan processing capacity is temporarily saturated. Please retry shortly.",
+            headers={"Retry-After": "5"},
+        )
+
+    try:
+        slot = ScanAdmissionSlot(loop, sem)
+        request.state.scan_admission_slot = slot
+        yield slot
+    finally:
+        if slot is not None:
+            slot.release_from_dependency()
+        elif acquired:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(sem.release)
+            except RuntimeError:
+                pass
 
 
 async def scan_history_rate_limiter(

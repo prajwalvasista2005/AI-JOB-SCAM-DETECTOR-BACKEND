@@ -6087,18 +6087,23 @@ class TestPhase44BProductionStabilization(Phase44BBaseTestCase):
                     if mock_callbacks_completed_count == 10:
                         mock_callbacks_completed_event.set()
 
-        # Seed User 1 in DB
+        # Seed User 1 and User 2 in DB
         db = self.SessionLocal()
         try:
             u = User(id=1, email="adm01_user@example.com", password_hash="dummy")
+            u2 = User(id=2, email="adm01_user2@example.com", password_hash="dummy")
             db.add(u)
+            db.add(u2)
             db.commit()
             db.refresh(u)
+            db.refresh(u2)
             token = create_access_token(u.id)
+            token2 = create_access_token(u2.id)
         finally:
             db.close()
 
         headers = {"Authorization": f"Bearer {token}"}
+        headers2 = {"Authorization": f"Bearer {token2}"}
         client = self.register_client(httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test"))
 
         with patch("app.routers.scan.create_scan", side_effect=blocking_create_scan):
@@ -6112,7 +6117,7 @@ class TestPhase44BProductionStabilization(Phase44BBaseTestCase):
 
             try:
                 await asyncio.to_thread(workers_entered_barrier.wait, timeout=10.0)
-                resp11 = await client.post("/scan/", json={"content": "Eleventh scan request that must be rejected"}, headers=headers)
+                resp11 = await client.post("/scan/", json={"content": "Eleventh scan request that must be rejected"}, headers=headers2)
                 self.assertEqual(resp11.status_code, 503)
                 self.assertEqual(resp11.headers.get("Retry-After"), "5")
                 self.assertEqual(resp11.json()["detail"], "Scan processing capacity is temporarily saturated. Please retry shortly.")

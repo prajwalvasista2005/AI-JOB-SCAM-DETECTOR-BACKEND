@@ -284,7 +284,10 @@ class TestRedisAsyncOperations(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["error"], "Redis service unavailable")
             self.assertIn("latency_ms", result)
             mock_log.assert_called_once()
-            self.assertIn("Connection refused by target", str(mock_log.call_args))
+            self.assertIn(
+                "Connection refused by target",
+                str(mock_log.call_args.args[2]),
+            )
 
     async def test_check_redis_health_authentication_failure_sanitized(self):
         """Health check logs auth failure as error and returns sanitized response."""
@@ -296,7 +299,7 @@ class TestRedisAsyncOperations(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["status"], "unhealthy")
             self.assertEqual(result["error"], "Redis service unavailable")
             mock_log.assert_called_once()
-            self.assertIn("WRONGPASS", str(mock_log.call_args))
+            self.assertIn("WRONGPASS", str(mock_log.call_args.args[2]))
 
     async def test_check_redis_health_authorization_failure_sanitized(self):
         """Health check logs authz failure as error and returns sanitized response."""

@@ -10,6 +10,7 @@ from app.core.rate_limit import (
     scan_history_rate_limiter,
     scan_rate_limiter,
 )
+from app.core.scan_concurrency_redis import RedisScanAdmissionSlot
 from app.models.user import User
 from app.schemas.scan import AnalysisMode, ScanRequest, ScanResponse, Verdict
 from app.services.scan_services import (
@@ -28,9 +29,9 @@ router = APIRouter(prefix="/scan", tags=["Scan"])
 def create_scan_endpoint(
     scan_request: ScanRequest,
     raw_request: Request = None,
-    slot: ScanAdmissionSlot = Depends(scan_admission_control),
     db: Session = Depends(get_db),
     current_user: User = Depends(scan_rate_limiter),
+    slot: ScanAdmissionSlot | RedisScanAdmissionSlot = Depends(scan_admission_control),
 ):
     if hasattr(slot, "accept_worker") and not slot.accept_worker():
         raise HTTPException(

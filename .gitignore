@@ -2,6 +2,11 @@
 __pycache__/
 *.py[cod]
 venv/
+.venv/
+node_modules/
 .pytest_cache/
 .coverage
 *.db
+*.log
+diagnostic_*.json
+repo_audit_bundle.txt
