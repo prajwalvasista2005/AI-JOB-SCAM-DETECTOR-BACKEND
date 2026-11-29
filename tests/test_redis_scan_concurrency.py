@@ -1434,6 +1434,102 @@ class TestTier3EndpointOrderingAndOutage(unittest.IsolatedAsyncioTestCase):
             settings.SCAN_LEASE_RENEWAL_INTERVAL_SECONDS = orig_renew
             invariant_violations.reset()
 
+    def test_ownership_lost_emits_structured_warning_on_scan_completion(self):
+        from app.routers.scan import create_scan_endpoint
+        from app.schemas.scan import ScanRequest
+        from app.services.scan_services import ScanServiceUnavailableError
+
+        mock_slot = MagicMock(spec=RedisScanAdmissionSlot)
+        mock_slot.accept_worker.return_value = True
+        mock_slot.ownership_lost = True
+        fake_user = MagicMock()
+        fake_user.id = 42
+        fake_db = MagicMock()
+        fake_scan = MagicMock(id=99)
+
+        with patch("app.routers.scan.create_scan", return_value=fake_scan), \
+             patch("app.routers.scan._emit_scan_telemetry") as mock_telemetry:
+            result = create_scan_endpoint(
+                scan_request=ScanRequest(content="Legitimate job posting content here."),
+                db=fake_db,
+                current_user=fake_user,
+                slot=mock_slot,
+            )
+
+        self.assertIs(result, fake_scan)
+        mock_slot.release_from_worker.assert_called_once_with()
+        mock_telemetry.assert_called_once_with(
+            event="scan_lease_ownership_lost_on_completion",
+            level=logging.WARNING,
+            payload={
+                "event": "scan_lease_ownership_lost_on_completion",
+                "user_id": 42,
+                "scan_completed": True,
+            },
+        )
+
+    def test_normal_scan_completion_does_not_emit_ownership_lost_warning(self):
+        from app.routers.scan import create_scan_endpoint
+        from app.schemas.scan import ScanRequest
+
+        mock_slot = MagicMock(spec=RedisScanAdmissionSlot)
+        mock_slot.accept_worker.return_value = True
+        mock_slot.ownership_lost = False
+        fake_user = MagicMock()
+        fake_user.id = 42
+        fake_db = MagicMock()
+        fake_scan = MagicMock(id=100)
+
+        with patch("app.routers.scan.create_scan", return_value=fake_scan), \
+             patch("app.routers.scan._emit_scan_telemetry") as mock_telemetry:
+            result = create_scan_endpoint(
+                scan_request=ScanRequest(content="Legitimate job posting content here."),
+                db=fake_db,
+                current_user=fake_user,
+                slot=mock_slot,
+            )
+
+        self.assertIs(result, fake_scan)
+        mock_slot.release_from_worker.assert_called_once_with()
+        mock_telemetry.assert_not_called()
+
+    def test_ownership_lost_telemetry_does_not_mask_scan_exception(self):
+        from fastapi import HTTPException
+        from app.routers.scan import create_scan_endpoint
+        from app.schemas.scan import ScanRequest
+        from app.services.scan_services import ScanServiceUnavailableError
+
+        mock_slot = MagicMock(spec=RedisScanAdmissionSlot)
+        mock_slot.accept_worker.return_value = True
+        mock_slot.ownership_lost = True
+        fake_user = MagicMock()
+        fake_user.id = 42
+        fake_db = MagicMock()
+
+        with patch(
+            "app.routers.scan.create_scan",
+            side_effect=ScanServiceUnavailableError(message="Engines down", retry_after=30),
+        ), patch("app.routers.scan._emit_scan_telemetry") as mock_telemetry:
+            with self.assertRaises(HTTPException) as ctx:
+                create_scan_endpoint(
+                    scan_request=ScanRequest(content="Legitimate job posting content here."),
+                    db=fake_db,
+                    current_user=fake_user,
+                    slot=mock_slot,
+                )
+
+        self.assertEqual(ctx.exception.status_code, 503)
+        mock_slot.release_from_worker.assert_called_once_with()
+        mock_telemetry.assert_called_once_with(
+            event="scan_lease_ownership_lost_on_completion",
+            level=logging.WARNING,
+            payload={
+                "event": "scan_lease_ownership_lost_on_completion",
+                "user_id": 42,
+                "scan_completed": False,
+            },
+        )
+
 
 # ============================================================================
 # TIER 4: REAL MULTI-PROCESS UVICORN INTEGRATION TESTS (S3-INT-4W-01 & S3-INT-4P-01)

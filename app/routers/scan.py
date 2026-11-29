@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
@@ -16,6 +18,7 @@ from app.schemas.scan import AnalysisMode, ScanRequest, ScanResponse, Verdict
 from app.services.scan_services import (
     ScanValidationError,
     ScanServiceUnavailableError,
+    _emit_scan_telemetry,
     create_scan,
     delete_scan,
     get_scan_by_id,
@@ -38,8 +41,11 @@ def create_scan_endpoint(
             status_code=status.HTTP_499_CLIENT_CLOSED_REQUEST if hasattr(status, "HTTP_499_CLIENT_CLOSED_REQUEST") else 499,
             detail="Request was cancelled before scan processing began",
         )
+    scan_completed = False
     try:
-        return create_scan(content=scan_request.content, user_id=current_user.id, db=db)
+        result = create_scan(content=scan_request.content, user_id=current_user.id, db=db)
+        scan_completed = True
+        return result
     except ScanValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -54,6 +60,16 @@ def create_scan_endpoint(
     finally:
         if hasattr(slot, "release_from_worker"):
             slot.release_from_worker()
+        if getattr(slot, "ownership_lost", False) is True:
+            _emit_scan_telemetry(
+                event="scan_lease_ownership_lost_on_completion",
+                level=logging.WARNING,
+                payload={
+                    "event": "scan_lease_ownership_lost_on_completion",
+                    "user_id": current_user.id,
+                    "scan_completed": scan_completed,
+                },
+            )
 
 
 @router.get("/", response_model=list[ScanResponse], status_code=status.HTTP_200_OK)
