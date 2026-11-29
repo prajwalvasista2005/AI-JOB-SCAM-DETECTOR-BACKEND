@@ -34,7 +34,6 @@ dnspython==2.8.0
 idna==3.19
 
 # Authentication & Security
-passlib==1.7.4
 bcrypt==4.0.1
 python-jose==3.5.0
 python-multipart==0.0.32

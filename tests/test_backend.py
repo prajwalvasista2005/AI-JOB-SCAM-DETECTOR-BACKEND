@@ -100,6 +100,7 @@ class TestSecurity(unittest.TestCase):
         password = "SecurePassword123!"
         hashed = hash_password(password)
         self.assertNotEqual(password, hashed)
+        self.assertTrue(hashed.startswith("$2b$12$"))
         self.assertTrue(verify_password(password, hashed))
         self.assertFalse(verify_password("WrongPassword!", hashed))
 
@@ -108,8 +109,122 @@ class TestSecurity(unittest.TestCase):
         result = verify_password("DummyTestPassword123", DUMMY_HASH)
         self.assertFalse(result)
 
+    def test_existing_2b_and_2a_hash_compatibility(self):
+        # Deterministic bcrypt vectors for "LegacyVectorPass123!"
+        hash_2b_12 = "$2b$12$JC2t3om/eVwXq3yhJEiMdO8Mc1qJuFI3KbZ85cGQXknJOGbwdCPgK"
+        hash_2a_12 = "$2a$12$AFSyaOP.WRRbZwzFqrHSceIbBlA.2ZiYyRF2AucATx4Y/tw1wHcD2"
+
+        self.assertTrue(verify_password("LegacyVectorPass123!", hash_2b_12))
+        self.assertFalse(verify_password("WrongPassword!", hash_2b_12))
+        self.assertTrue(verify_password("LegacyVectorPass123!", hash_2a_12))
+        self.assertFalse(verify_password("WrongPassword!", hash_2a_12))
+
+    def test_malformed_and_unsupported_hashes_return_false_safely(self):
+        malformed_hashes = [
+            "",
+            "not-a-hash",
+            "$2b$12$invalid",  # Truncated $2b$ hash must not panic bcrypt
+            "$2b$03$e86gUvS.qX9E1M7M4G1e6eJqMh1bW1Kz8YQhK0l9E4.gJzN6m9zKe",  # Out-of-range cost
+            "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+            "$pbkdf2-sha256$29000$abc$def",
+            None,
+        ]
+        for bad_hash in malformed_hashes:
+            self.assertFalse(
+                verify_password("AnyPassword123!", bad_hash),
+                f"Expected False for malformed/unsupported hash: {bad_hash!r}",
+            )
+
+    def test_utf8_72_byte_boundary_and_legacy_verification(self):
+        # Exactly 72 UTF-8 bytes (72 ASCII chars) succeeds
+        exact_72 = "a" * 72
+        hashed_72 = hash_password(exact_72)
+        self.assertTrue(verify_password(exact_72, hashed_72))
+
+        # Multi-byte UTF-8 under 72 chars but >72 bytes is rejected for new hashes
+        utf8_over_72 = "\U0001f512" * 19  # 19 chars, 76 UTF-8 bytes
+        with self.assertRaises(ValueError):
+            hash_password(utf8_over_72)
+
+        # Schema rejects >72 UTF-8 bytes at registration even when <=72 characters
+        with self.assertRaises(ValidationError):
+            UserCreate(email="utf8_limit@example.com", password=utf8_over_72)
+
+        # Legacy hash created under silent 72-byte truncation remains verifiable
+        legacy_utf8_pw = "\U0001f512" * 25  # 25 chars, 100 UTF-8 bytes
+        legacy_hash = "$2b$04$0LOPE9/dHoFCG59o5iZz6uFspbG4yJ79LqCyX43nI7cH6uK6vYYwq"
+        self.assertTrue(verify_password(legacy_utf8_pw, legacy_hash))
+        self.assertFalse(verify_password("\U0001f512" * 17 + "x", legacy_hash))
+
     def test_normalize_email(self):
         self.assertEqual(normalize_email("  Test@Example.COM  "), "test@example.com")
+
+
+class TestPasswordHashingCompatibilityEndpoints(unittest.TestCase):
+    def setUp(self):
+        limiter.reset()
+        self.engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=self.engine)
+        self.Session = sessionmaker(bind=self.engine)
+
+        def override_get_db():
+            db = self.Session()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = override_get_db
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        app.dependency_overrides.clear()
+        limiter.reset()
+        self.engine.dispose()
+
+    def test_register_rejects_password_over_72_utf8_bytes(self):
+        utf8_over_72 = "\U0001f512" * 19  # 19 chars, 76 UTF-8 bytes
+        res = self.client.post(
+            "/users/",
+            json={"email": "utf8_user@example.com", "password": utf8_over_72},
+        )
+        self.assertEqual(res.status_code, 422)
+
+    def test_login_with_malformed_stored_hash_returns_401_not_500(self):
+        db = self.Session()
+        try:
+            db.add(User(email="corrupt_hash@example.com", password_hash="$2b$12$invalid"))
+            db.commit()
+        finally:
+            db.close()
+
+        res = self.client.post(
+            "/auth/login",
+            data={"username": "corrupt_hash@example.com", "password": "SomePassword123!"},
+        )
+        self.assertEqual(res.status_code, 401)
+        self.assertEqual(res.json()["detail"], "Invalid credentials")
+
+    def test_login_succeeds_for_legacy_over_72_utf8_bytes_user(self):
+        legacy_utf8_pw = "\U0001f512" * 25  # 25 chars, 100 UTF-8 bytes
+        legacy_hash = "$2b$04$0LOPE9/dHoFCG59o5iZz6uFspbG4yJ79LqCyX43nI7cH6uK6vYYwq"
+        db = self.Session()
+        try:
+            db.add(User(email="legacy_utf8@example.com", password_hash=legacy_hash))
+            db.commit()
+        finally:
+            db.close()
+
+        res = self.client.post(
+            "/auth/login",
+            data={"username": "legacy_utf8@example.com", "password": legacy_utf8_pw},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["token_type"], "bearer")
 
 
 class TestAuth(unittest.TestCase):
