@@ -230,7 +230,7 @@ class TestTier1ScanConcurrencyConfigAndPrimitives(unittest.TestCase):
         # Omitted SCAN_CONCURRENCY_REDIS_ENABLED auto-enables in production
         s_prod = Settings(
             DATABASE_URL="sqlite:///:memory:",
-            SECRET_KEY="s",
+            SECRET_KEY=VALID_HMAC_SECRET,
             GEMINI_API_KEY="k",
             ENVIRONMENT="production",
             RATE_LIMIT_REDIS_ENABLED=True,
@@ -242,7 +242,7 @@ class TestTier1ScanConcurrencyConfigAndPrimitives(unittest.TestCase):
         with self.assertRaises(ValidationError) as exc:
             Settings(
                 DATABASE_URL="sqlite:///:memory:",
-                SECRET_KEY="s",
+                SECRET_KEY=VALID_HMAC_SECRET,
                 GEMINI_API_KEY="k",
                 ENVIRONMENT="prod",
                 RATE_LIMIT_REDIS_ENABLED=True,

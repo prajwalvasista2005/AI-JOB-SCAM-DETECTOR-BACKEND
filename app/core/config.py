@@ -340,6 +340,47 @@ class Settings(BaseSettings):
                 )
         return self
 
+    @model_validator(mode="after")
+    def validate_jwt_secret_key(self) -> "Settings":
+        """
+        Validates JWT SECRET_KEY strength and placeholder rejection in production.
+        In production environments (ENVIRONMENT normalized to 'production' or 'prod'),
+        requires >= 32 UTF-8 bytes of non-whitespace secret material (after trimming
+        surrounding whitespace) and rejects known placeholder/example values.
+        Assigns the trimmed secret back to self.SECRET_KEY so JWT signing and
+        verification use the exact validated value.
+        Never logs or exposes the secret in exception messages.
+        """
+        normalized_env = self.ENVIRONMENT.strip().lower()
+        if normalized_env not in ("production", "prod"):
+            return self
+
+        trimmed_secret = self.SECRET_KEY.strip() if self.SECRET_KEY else ""
+        if not trimmed_secret:
+            raise ValueError(
+                "SECRET_KEY cannot be empty or whitespace in production"
+            )
+        if len(trimmed_secret.encode("utf-8")) < 32:
+            raise ValueError(
+                "SECRET_KEY must contain at least 32 bytes of secret material "
+                "(after trimming surrounding whitespace) in production"
+            )
+
+        placeholder_secrets = {
+            "change_this_to_a_secure_random_secret_key",
+            "replace_with_a_secure_random_secret_key",
+            "your_secret_key",
+            "changeme",
+            "secret",
+        }
+        if trimmed_secret.lower() in placeholder_secrets:
+            raise ValueError(
+                "SECRET_KEY cannot use a default or placeholder value in production"
+            )
+
+        self.SECRET_KEY = trimmed_secret
+        return self
+
     model_config = SettingsConfigDict(
         env_file=".env",
         extra="ignore"

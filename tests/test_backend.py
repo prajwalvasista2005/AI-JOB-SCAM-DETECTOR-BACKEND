@@ -7006,5 +7006,78 @@ class TestPhase44BProductionStabilization(Phase44BBaseTestCase):
             db.close()
 
 
+class TestJwtSecretKeyValidation(unittest.TestCase):
+    """Isolated unit tests for production JWT SECRET_KEY strength and placeholder validation."""
+
+    _VALID_SECRET_32 = "x" * 32
+    _VALID_HMAC_32 = "h" * 32
+
+    @staticmethod
+    def _build_settings(**overrides):
+        from app.core.config import Settings
+
+        base = {
+            "_env_file": None,
+            "DATABASE_URL": "sqlite:///:memory:",
+            "SECRET_KEY": "test-secret",
+            "GEMINI_API_KEY": "k",
+            "ENVIRONMENT": "development",
+        }
+        base.update(overrides)
+        return Settings(**base)
+
+    def test_non_production_environments_allow_short_secrets(self):
+        for env_name in ("development", "test"):
+            for short_secret in ("s", "test-secret", "testsecret"):
+                with self.subTest(env=env_name, secret=short_secret):
+                    s = self._build_settings(ENVIRONMENT=env_name, SECRET_KEY=short_secret)
+                    self.assertEqual(s.SECRET_KEY, short_secret)
+
+    def test_production_rejects_empty_whitespace_short_and_placeholder_secrets(self):
+        bad_secrets = [
+            ("empty", ""),
+            ("whitespace_only", "   \t\n  "),
+            ("31_bytes", "a" * 31),
+            ("padded_31_bytes", f"  {'a' * 31}  "),
+            ("env_example_placeholder", "change_this_to_a_secure_random_secret_key"),
+            ("placeholder_case_padded", "  CHANGE_THIS_TO_A_SECURE_RANDOM_SECRET_KEY  "),
+        ]
+        for env_name in ("production", "prod", " PRODUCTION ", " Prod "):
+            for label, secret_val in bad_secrets:
+                with self.subTest(env=env_name, case=label):
+                    with self.assertRaises(ValidationError) as ctx:
+                        self._build_settings(
+                            ENVIRONMENT=env_name,
+                            SECRET_KEY=secret_val,
+                            RATE_LIMIT_REDIS_ENABLED=True,
+                            RATE_LIMIT_HMAC_SECRET=self._VALID_HMAC_32,
+                            SCAN_CONCURRENCY_REDIS_ENABLED=True,
+                        )
+                    err_text = str(ctx.exception)
+                    if secret_val.strip():
+                        self.assertNotIn(secret_val.strip(), err_text)
+
+    def test_production_accepts_and_normalizes_valid_32_byte_secret(self):
+        padded_valid = f"  {self._VALID_SECRET_32}  "
+        s = self._build_settings(
+            ENVIRONMENT="production",
+            SECRET_KEY=padded_valid,
+            RATE_LIMIT_REDIS_ENABLED=True,
+            RATE_LIMIT_HMAC_SECRET=self._VALID_HMAC_32,
+            SCAN_CONCURRENCY_REDIS_ENABLED=True,
+        )
+        self.assertEqual(s.SECRET_KEY, self._VALID_SECRET_32)
+
+        from app.core import auth as auth_mod
+        from app.core import dependencies as dep_mod
+
+        with patch.object(auth_mod.settings, "SECRET_KEY", s.SECRET_KEY), patch.object(
+            dep_mod.settings, "SECRET_KEY", s.SECRET_KEY
+        ):
+            token = auth_mod.create_access_token(42)
+            decoded = jwt.decode(token, s.SECRET_KEY, algorithms=[s.ALGORITHM])
+            self.assertEqual(decoded["sub"], "42")
+
+
 if __name__ == "__main__":
     unittest.main()

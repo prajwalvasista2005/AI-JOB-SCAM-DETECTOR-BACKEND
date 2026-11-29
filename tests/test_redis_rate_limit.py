@@ -209,6 +209,7 @@ class TestTier1PydanticSettingsValidation(unittest.TestCase):
         with self.assertRaises(ValidationError) as exc:
             Settings(
                 ENVIRONMENT="production",
+                SECRET_KEY=VALID_SECRET,
                 RATE_LIMIT_REDIS_ENABLED=False,
                 RATE_LIMIT_HMAC_SECRET="",
             )
@@ -219,6 +220,7 @@ class TestTier1PydanticSettingsValidation(unittest.TestCase):
         with self.assertRaises(ValidationError) as exc:
             Settings(
                 ENVIRONMENT="production",
+                SECRET_KEY=VALID_SECRET,
                 RATE_LIMIT_REDIS_ENABLED=True,
                 RATE_LIMIT_HMAC_SECRET="",
             )
@@ -228,6 +230,7 @@ class TestTier1PydanticSettingsValidation(unittest.TestCase):
         """In production, setting both RATE_LIMIT_REDIS_ENABLED=True and valid secret succeeds."""
         s = Settings(
             ENVIRONMENT="production",
+            SECRET_KEY=VALID_SECRET,
             RATE_LIMIT_REDIS_ENABLED=True,
             RATE_LIMIT_HMAC_SECRET=VALID_SECRET,
         )
