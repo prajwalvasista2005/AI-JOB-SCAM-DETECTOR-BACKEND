@@ -227,6 +227,131 @@ class TestPasswordHashingCompatibilityEndpoints(unittest.TestCase):
         self.assertEqual(res.json()["token_type"], "bearer")
 
 
+class TestSecurityHeadersAndProxyTrust(unittest.TestCase):
+    EXPECTED_HEADERS = {
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "no-referrer",
+    }
+
+    def setUp(self):
+        limiter.reset()
+        self.engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=self.engine)
+        self.Session = sessionmaker(bind=self.engine)
+
+        def override_get_db():
+            db = self.Session()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = override_get_db
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        app.dependency_overrides.clear()
+        limiter.reset()
+        self.engine.dispose()
+
+    def _assert_baseline_headers(self, response):
+        for name, expected in self.EXPECTED_HEADERS.items():
+            self.assertEqual(response.headers.get(name), expected)
+            self.assertEqual(len(response.headers.get_list(name)), 1)
+
+    def test_security_headers_on_health_success(self):
+        res = self.client.get("/health")
+        self.assertEqual(res.status_code, 200)
+        self._assert_baseline_headers(res)
+
+    def test_security_headers_on_auth_error_responses(self):
+        res_401 = self.client.post(
+            "/auth/login",
+            data={"username": "missing@example.com", "password": "WrongPassword123!"},
+        )
+        self.assertEqual(res_401.status_code, 401)
+        self._assert_baseline_headers(res_401)
+
+        res_422 = self.client.post("/auth/login", data={})
+        self.assertEqual(res_422.status_code, 422)
+        self._assert_baseline_headers(res_422)
+
+    def test_security_headers_on_not_found_and_docs_html(self):
+        res_404 = self.client.get("/nonexistent")
+        self.assertEqual(res_404.status_code, 404)
+        self._assert_baseline_headers(res_404)
+
+        res_docs = self.client.get("/docs")
+        self.assertEqual(res_docs.status_code, 200)
+        self.assertIn("text/html", res_docs.headers.get("content-type", ""))
+        self._assert_baseline_headers(res_docs)
+
+    def test_cors_headers_preserved_alongside_security_headers(self):
+        origin = "http://localhost:3000"
+        res = self.client.get("/health", headers={"Origin": origin})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get("access-control-allow-origin"), origin)
+        self._assert_baseline_headers(res)
+
+        preflight = self.client.options(
+            "/health",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(preflight.headers.get("access-control-allow-origin"), origin)
+        self._assert_baseline_headers(preflight)
+
+    def test_spoofed_forwarded_headers_do_not_bypass_rate_limit_or_alter_behavior(self):
+        with patch.object(settings, "TRUSTED_PROXIES", []):
+            for i in range(5):
+                res = self.client.post(
+                    "/auth/login",
+                    data={"username": "spoof@example.com", "password": "WrongPassword!"},
+                    headers={
+                        "X-Forwarded-For": f"203.0.113.{10 + i}",
+                        "X-Forwarded-Host": "evil.example.com",
+                        "X-Forwarded-Proto": "https",
+                        "Forwarded": f"for=203.0.113.{10 + i};host=evil.example.com;proto=https",
+                    },
+                )
+                self.assertEqual(res.status_code, 401)
+                self._assert_baseline_headers(res)
+
+            # 6th attempt with a fresh spoofed X-Forwarded-For must still be rate-limited
+            res6 = self.client.post(
+                "/auth/login",
+                data={"username": "spoof@example.com", "password": "WrongPassword!"},
+                headers={
+                    "X-Forwarded-For": "198.51.100.99",
+                    "X-Forwarded-Host": "evil2.example.com",
+                    "X-Forwarded-Proto": "http",
+                    "Forwarded": "for=198.51.100.99;host=evil2.example.com;proto=http",
+                },
+            )
+            self.assertEqual(res6.status_code, 429)
+            self._assert_baseline_headers(res6)
+
+    def test_dockerfile_disables_uvicorn_proxy_headers(self):
+        dockerfile_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "Dockerfile",
+        )
+        with open(dockerfile_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        cmd_lines = [line.strip() for line in content.splitlines() if line.strip().startswith("CMD [")]
+        self.assertEqual(len(cmd_lines), 1)
+        self.assertIn("uvicorn", cmd_lines[0])
+        self.assertIn("--no-proxy-headers", cmd_lines[0])
+
+
 class TestAuth(unittest.TestCase):
     def test_jwt_token_creation_and_payload(self):
         user_id = 42
