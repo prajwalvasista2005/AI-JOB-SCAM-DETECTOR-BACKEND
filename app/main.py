@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import logging
 from typing import Any
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,6 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.core.redis import check_redis_health, close_redis_pool, get_redis_client, init_redis_pool
 from app.routers import auth, scan, user
+from app.services.gemini_service import close_gemini_client
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -22,6 +26,12 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        # Shutdown: Close Gemini client if initialized (isolated so other cleanup always runs)
+        try:
+            close_gemini_client()
+        except Exception:
+            logger.exception("Error closing Gemini client during shutdown")
+
         # Shutdown: Gracefully disconnect Redis pool
         redis_client = getattr(app.state, "redis_client", None)
         redis_pool = getattr(app.state, "redis_pool", None)

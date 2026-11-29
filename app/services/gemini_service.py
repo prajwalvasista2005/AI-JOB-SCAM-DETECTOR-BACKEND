@@ -1,4 +1,5 @@
 import json
+import threading
 from typing import Any
 
 from google import genai
@@ -7,7 +8,34 @@ from google.genai import types
 from app.core.config import settings
 
 
-client = genai.Client(api_key=settings.GEMINI_API_KEY)
+_client_lock = threading.Lock()
+_client: genai.Client | None = None
+
+
+def get_gemini_client() -> genai.Client:
+    """Return the process-wide Gemini client, initializing it lazily and thread-safely."""
+    global _client
+    if _client is not None:
+        return _client
+
+    with _client_lock:
+        if _client is None:
+            api_key = settings.GEMINI_API_KEY
+            if not isinstance(api_key, str) or not api_key.strip():
+                raise ValueError("Gemini API key is not configured")
+            _client = genai.Client(api_key=api_key.strip())
+        return _client
+
+
+def close_gemini_client() -> None:
+    """Close and reset the process-wide Gemini client if it has been initialized."""
+    global _client
+    with _client_lock:
+        client_to_close = _client
+        _client = None
+
+    if client_to_close is not None:
+        client_to_close.close()
 
 EXTRACTION_FIELDS: tuple[str, ...] = (
     "company_name",
@@ -112,7 +140,7 @@ def analyze_job_content(content: str) -> dict:
         "--- END UNTRUSTED JOB POSTING ---"
     )
 
-    response = client.models.generate_content(
+    response = get_gemini_client().models.generate_content(
         model=settings.GEMINI_MODEL,
         contents=user_content,
         config=types.GenerateContentConfig(
