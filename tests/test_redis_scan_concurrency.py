@@ -772,7 +772,8 @@ def _build_diagnostic_summary(diag_telemetry):
     try:
         sanitized = _sanitize_for_json(diag_telemetry)
         report_json = json.dumps(sanitized, indent=2, allow_nan=False)
-        out_path = Path("diagnostic_test_s3_acq_to_01.json")
+        out_path = Path("diagnostics") / "diagnostic_test_s3_acq_to_01.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(report_json, encoding="utf-8")
         print(f"\n[DIAGNOSTIC TELEMETRY CAPTURED] Wrote {len(report_json)} bytes to {out_path.resolve()}")
     except Exception as ser_err:

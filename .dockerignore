@@ -13,6 +13,7 @@ __pycache__/
 *.log
 *.md
 diagnostic_*.json
+diagnostics/
 repo_audit_bundle.txt
 tests/
 Dockerfile

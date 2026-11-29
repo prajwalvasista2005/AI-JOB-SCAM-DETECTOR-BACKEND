@@ -9,4 +9,5 @@ node_modules/
 *.db
 *.log
 diagnostic_*.json
+diagnostics/
 repo_audit_bundle.txt
