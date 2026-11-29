@@ -6622,10 +6622,10 @@ class TestPhase44BProductionStabilization(Phase44BBaseTestCase):
             mock_close2.assert_called_once()
 
     def test_p44b_db_02_postgresql_engine_configuration_isolated(self):
-        repo_root = r"C:\Users\vasista0305\OneDrive\Desktop\AI-JOB-SCAM-DETECTOR"
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         script = textwrap.dedent(f"""
             import sys
-            sys.path.insert(0, r"{repo_root}")
+            sys.path.insert(0, {repo_root!r})
             from unittest.mock import patch
             from app.core.config import settings
 
