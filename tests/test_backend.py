@@ -79,6 +79,7 @@ from app.services.url_fetch_service import (
     ALLOWED_CONTENT_TYPES,
     ALLOWED_PORTS,
     ALLOWED_SCHEMES,
+    DeadlineNetworkStream,
     JobHTMLTextExtractor,
     PinningSyncBackend,
     PinningTransport,
@@ -3090,6 +3091,17 @@ class TestSecureURLIngestion(unittest.TestCase):
             "2002:c0a8:101::",    # 192.168.1.1
             "2002:a9fe:a9fe::",   # 169.254.169.254
             "2002:6440:1::",      # 100.64.0.1
+            # NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+            "64:ff9b::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            # Teredo (2001::/32)
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            # IPv4-compatible IPv6 (::/96)
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "::169.254.169.254",
             # IPv4 benchmarking range (198.18.0.0/15)
             "198.18.0.1",
             "198.19.255.254",
@@ -3439,6 +3451,170 @@ class TestSecureURLIngestion(unittest.TestCase):
         text, final_url = fetch_job_url("https://example.com/job-fr", transport=transport)
         self.assertIn("Soci\xe9t\xe9 d'ing\xe9nierie recrute un d\xe9veloppeur en CDI", text)
         self.assertIn("Venez travailler avec nous.", text)
+
+    def test_fetch_job_url_strict_content_type_rejections(self):
+        """Missing Content-Type and non-allowlisted text/* subtypes are rejected; xhtml/plain are accepted."""
+        rejected_headers = [
+            {},  # Missing Content-Type
+            {"Content-Type": ""},
+            {"Content-Type": "text/javascript; charset=utf-8"},
+            {"Content-Type": "text/css"},
+            {"Content-Type": "text/csv"},
+        ]
+        for hdrs in rejected_headers:
+            with self.subTest(headers=hdrs):
+                transport = httpx.MockTransport(
+                    lambda req, h=hdrs: httpx.Response(
+                        200,
+                        headers=h,
+                        content=b"<html><body><p>Senior Engineer role at AcmeCorp.</p></body></html>",
+                    )
+                )
+                with self.assertRaises(URLContentTypeError) as ctx:
+                    fetch_job_url("https://example.com/asset", transport=transport)
+                self.assertIn("Unsupported page content type", str(ctx.exception))
+
+        # application/xhtml+xml and text/plain with parameters remain accepted
+        for ct in ("application/xhtml+xml; charset=utf-8", "text/plain; charset=utf-8"):
+            with self.subTest(content_type=ct):
+                body = (
+                    b"<html><body><h1>Cloud Architect</h1><p>Full-time remote position.</p></body></html>"
+                    if "xhtml" in ct
+                    else b"Cloud Architect - Full-time remote position at ExampleCorp."
+                )
+                transport = httpx.MockTransport(
+                    lambda req, c=ct, b=body: httpx.Response(200, headers={"Content-Type": c}, content=b)
+                )
+                text, _ = fetch_job_url("https://example.com/job", transport=transport)
+                self.assertIn("Cloud Architect", text)
+
+    def test_html_boilerplate_reduction_preserves_job_content(self):
+        """Extractor strips nav, footer, aside, iframe, and form regions while preserving job details."""
+        html = (
+            "<html><body>"
+            "<nav><a href='/'>Home</a><a href='/login'>Sign In</a></nav>"
+            "<header><h1>Principal Security Engineer</h1><span>AcmeCorp - Remote</span></header>"
+            "<main>"
+            "<article><p>We are seeking a Principal Security Engineer to lead AppSec.</p></article>"
+            "<aside><h3>Similar Jobs</h3><p>Click here for unrelated listings.</p></aside>"
+            "<form><label>Quick Apply Email</label><input type='email' /></form>"
+            "<iframe>Your browser does not support iframes.</iframe>"
+            "</main>"
+            "<footer><p>Copyright 2026 AcmeCorp. Privacy Policy. Cookie Settings.</p></footer>"
+            "</body></html>"
+        )
+        extracted = extract_readable_text(html.encode("utf-8"), "text/html")
+        self.assertIn("Principal Security Engineer", extracted)
+        self.assertIn("AcmeCorp - Remote", extracted)
+        self.assertIn("We are seeking a Principal Security Engineer to lead AppSec.", extracted)
+        self.assertNotIn("Sign In", extracted)
+        self.assertNotIn("Similar Jobs", extracted)
+        self.assertNotIn("Quick Apply Email", extracted)
+        self.assertNotIn("does not support iframes", extracted)
+        self.assertNotIn("Privacy Policy", extracted)
+
+    def test_extraction_rejects_unusable_pages_but_allows_legitimate_login_mentions(self):
+        """JS challenges, bot-walls, and login-walls are rejected, while real job posts mentioning login pass."""
+        unusable_pages = [
+            "<html><body><p>You need to enable JavaScript to run this app.</p></body></html>",
+            "<html><body><h1>Just a moment...</h1><p>Checking your browser before accessing example.com.</p></body></html>",
+            "<html><body><p>Verify you are human to continue.</p></body></html>",
+            "<html><body><h2>Sign in to view this job</h2><p>Please sign in to continue.</p></body></html>",
+        ]
+        for html in unusable_pages:
+            with self.subTest(html=html):
+                with self.assertRaises(URLExtractionError):
+                    extract_readable_text(html.encode("utf-8"), "text/html")
+
+        legitimate_html = (
+            "<html><body><h1>Backend Platform Engineer</h1>"
+            "<p>Join our identity team building secure login and SSO workflows. "
+            "Apply online via our careers portal to schedule an interview.</p></body></html>"
+        )
+        extracted = extract_readable_text(legitimate_html.encode("utf-8"), "text/html")
+        self.assertIn("Backend Platform Engineer", extracted)
+        self.assertIn("secure login and SSO workflows", extracted)
+
+    def test_total_fetch_deadline_bounded_on_stream_and_slow_drip(self):
+        """DeadlineNetworkStream bounds blocking socket read timeouts and fetch_job_url enforces total deadline."""
+        import httpcore
+
+        recorded_timeouts: list[float | None] = []
+
+        class MockRawStream(httpcore.NetworkStream):
+            def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+                recorded_timeouts.append(timeout)
+                time.sleep(0.06)
+                return b"x"
+
+            def write(self, buffer: bytes, timeout: float | None = None) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+                return self
+
+            def get_extra_info(self, info: str):
+                return None
+
+        # 1. Verify DeadlineNetworkStream caps per-read timeout to remaining wall-clock budget
+        deadline = time.monotonic() + 0.1
+        wrapped = DeadlineNetworkStream(MockRawStream(), deadline=deadline)
+        first = wrapped.read(1024, timeout=5.0)
+        self.assertEqual(first, b"x")
+        self.assertIsNotNone(recorded_timeouts[0])
+        self.assertLessEqual(recorded_timeouts[0], 0.1)
+        time.sleep(0.06)
+        with self.assertRaises(httpcore.ReadTimeout):
+            wrapped.read(1024, timeout=5.0)
+
+        # 2. Verify fetch_job_url aborts slow-drip streaming when total deadline expires
+        class SlowDripStream(httpx.SyncByteStream):
+            def __iter__(self):
+                for _ in range(5):
+                    time.sleep(0.05)
+                    yield b"<p>chunk</p>"
+
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(200, headers={"Content-Type": "text/html"}, stream=SlowDripStream())
+        )
+        with self.assertRaises(URLTimeoutError):
+            fetch_job_url(
+                "https://example.com/slow-drip",
+                transport=transport,
+                timeout_total=0.12,
+                timeout_connect=0.12,
+                timeout_read=5.0,
+            )
+
+    def test_safe_error_handling_hides_internal_details_and_maps_timeouts(self):
+        """Network/timeout errors map cleanly without leaking internal socket or host details."""
+        import httpcore
+
+        # WriteTimeout and PoolTimeout map to URLTimeoutError
+        for exc_cls in (httpcore.WriteTimeout, httpcore.PoolTimeout):
+            with self.subTest(exc_cls=exc_cls):
+                backend = PinningSyncBackend(
+                    dns_resolver=lambda host, port: [(1, "93.184.216.34", 443)]
+                )
+                transport = PinningTransport(backend=backend)
+                with patch.object(transport._pool, "handle_request", side_effect=exc_cls("internal socket timeout 10.99.1.5")):
+                    with self.assertRaises(URLTimeoutError) as ctx:
+                        fetch_job_url("https://example.com/job", transport=transport)
+                    self.assertNotIn("10.99.1.5", str(ctx.exception))
+
+        # ConnectError does not leak internal host/socket error string
+        backend = PinningSyncBackend(
+            dns_resolver=lambda host, port: [(1, "93.184.216.34", 443)]
+        )
+        transport = PinningTransport(backend=backend)
+        with patch.object(transport._pool, "handle_request", side_effect=httpcore.ConnectError("Errno 111 internal-proxy.corp:8443")):
+            with self.assertRaises(URLFetchError) as ctx:
+                fetch_job_url("https://example.com/job", transport=transport)
+            self.assertNotIn("internal-proxy.corp", str(ctx.exception))
+            self.assertNotIn("Errno 111", str(ctx.exception))
 
     # 6. create_scan URL Integration
     @patch("app.services.scan_services.analyze_job_content")

@@ -3,9 +3,10 @@ import logging
 import re
 import socket
 import ssl
+import time
 import unicodedata
 from html.parser import HTMLParser
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urljoin, urlparse
 
 import httpcore
@@ -166,24 +167,36 @@ def validate_url_syntax(url_str: str) -> tuple[str, str, int, str]:
 class JobHTMLTextExtractor(HTMLParser):
     """
     Extracts visible readable text from HTML markup without executing scripts.
-    Discards script, style, noscript, svg, canvas, template, and head contents.
+    Discards script, style, noscript, svg, canvas, template, head, and
+    common boilerplate regions (nav, footer, aside, iframe, form).
     """
     def __init__(self):
         super().__init__()
         self._ignore_tags = {
-            "script", "style", "noscript", "svg", "canvas", "template", "head"
+            "script",
+            "style",
+            "noscript",
+            "svg",
+            "canvas",
+            "template",
+            "head",
+            "nav",
+            "footer",
+            "aside",
+            "iframe",
+            "form",
         }
-        self._current_ignored = 0
+        self._ignored_stack: list[str] = []
         self._pieces: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
         tag_lower = tag.lower()
         if tag_lower in self._ignore_tags:
-            self._current_ignored += 1
+            self._ignored_stack.append(tag_lower)
         elif tag_lower == "body":
             # In HTML5, </head> is optional before <body>.
             # Reset ignored state when body tag begins.
-            self._current_ignored = 0
+            self._ignored_stack.clear()
             self._pieces.append("\n")
         elif tag_lower in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article"):
             self._pieces.append("\n")
@@ -191,12 +204,15 @@ class JobHTMLTextExtractor(HTMLParser):
     def handle_endtag(self, tag: str):
         tag_lower = tag.lower()
         if tag_lower in self._ignore_tags:
-            self._current_ignored = max(0, self._current_ignored - 1)
+            if tag_lower in self._ignored_stack:
+                # Pop back to the matching tag to tolerate unclosed inner ignored tags.
+                idx = len(self._ignored_stack) - 1 - self._ignored_stack[::-1].index(tag_lower)
+                del self._ignored_stack[idx:]
         elif tag_lower in ("p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article"):
             self._pieces.append("\n")
 
     def handle_data(self, data: str):
-        if self._current_ignored == 0:
+        if not self._ignored_stack:
             self._pieces.append(data)
 
     def get_text(self) -> str:
@@ -204,6 +220,52 @@ class JobHTMLTextExtractor(HTMLParser):
         lines = [line.strip() for line in raw_text.splitlines()]
         cleaned = "\n".join(line for line in lines if line)
         return cleaned
+
+
+_UNUSABLE_PAGE_PHRASES = (
+    # JavaScript-required / SPA shell indicators
+    "enable javascript",
+    "javascript is required",
+    "javascript is disabled",
+    "requires javascript",
+    "turn on javascript",
+    "you need to enable javascript to run this app",
+    "please enable javascript to view",
+    # Bot-wall / CAPTCHA / Cloudflare challenge indicators
+    "just a moment...",
+    "checking your browser before accessing",
+    "verify you are human",
+    "verifying you are human",
+    "complete the security check",
+    "attention required! | cloudflare",
+    "ddos protection by",
+    "unusual traffic from your computer",
+    "pardon our interruption",
+    # Login-wall / auth-gate indicators
+    "sign in to continue",
+    "log in to continue",
+    "login to continue",
+    "sign in to view this job",
+    "log in to view this job",
+    "please sign in to",
+    "please log in to",
+    "you must be logged in to",
+    "create an account to view",
+    "join now to see",
+)
+
+
+def _is_unusable_page_text(extracted: str) -> bool:
+    """
+    Detects short/gate-like pages that represent a JS challenge, bot-wall,
+    or login-wall rather than an actual job description.
+    Only triggers on short extracted payloads (< 600 chars) to avoid false
+    positives on full job descriptions that mention logging in or applying.
+    """
+    if len(extracted) >= 600:
+        return False
+    normalized = " ".join(extracted.lower().split())
+    return any(phrase in normalized for phrase in _UNUSABLE_PAGE_PHRASES)
 
 
 def extract_readable_text(
@@ -264,9 +326,9 @@ def extract_readable_text(
 
     # Enforce minimum readable text requirement
     non_ws_count = sum(1 for c in extracted if not c.isspace())
-    if non_ws_count < settings.URL_FETCH_MIN_TEXT_LENGTH:
+    if non_ws_count < settings.URL_FETCH_MIN_TEXT_LENGTH or _is_unusable_page_text(extracted):
         raise URLExtractionError(
-            "The webpage did not contain readable job posting text (it may be blank or require JavaScript to render). Please copy and paste the job description text directly."
+            "The webpage did not contain readable job posting text (it may be blank, gated behind a login/bot check, or require JavaScript to render). Please copy and paste the job description text directly."
         )
 
     # Cap text length
@@ -276,15 +338,68 @@ def extract_readable_text(
     return extracted
 
 
+class DeadlineNetworkStream(httpcore.NetworkStream):
+    """
+    Wraps an httpcore.NetworkStream so every blocking read, write, and TLS
+    handshake is bounded by the remaining overall monotonic deadline.
+    """
+    def __init__(self, stream: httpcore.NetworkStream, deadline: float) -> None:
+        self._stream = stream
+        self._deadline = deadline
+
+    def _effective_timeout(
+        self, timeout: float | None, timeout_exc_cls: type[Exception]
+    ) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise timeout_exc_cls("Total URL fetch deadline exceeded.")
+        if timeout is None:
+            return remaining
+        return min(timeout, remaining)
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        effective = self._effective_timeout(timeout, httpcore.ReadTimeout)
+        return self._stream.read(max_bytes, timeout=effective)
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        effective = self._effective_timeout(timeout, httpcore.WriteTimeout)
+        self._stream.write(buffer, timeout=effective)
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        effective = self._effective_timeout(timeout, httpcore.ConnectTimeout)
+        tls_stream = self._stream.start_tls(
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
+            timeout=effective,
+        )
+        return DeadlineNetworkStream(tls_stream, self._deadline)
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._stream.get_extra_info(info)
+
+
 class PinningSyncBackend(httpcore.SyncBackend):
     """
     Custom httpcore network backend that enforces connection-time DNS resolution,
     validates every resolved IP address, fails closed on any non-public address,
     and pins the TCP connection to a validated IP without a secondary DNS lookup.
     """
-    def __init__(self, dns_resolver: Callable[[str, int], list[tuple[int, str, int]]] | None = None):
+    def __init__(
+        self,
+        dns_resolver: Callable[[str, int], list[tuple[int, str, int]]] | None = None,
+        deadline: float | None = None,
+    ):
         super().__init__()
         self._dns_resolver = dns_resolver
+        self._deadline = deadline
 
     def _resolve(self, host: str, port: int) -> list[tuple[int, str, int]]:
         try:
@@ -340,15 +455,24 @@ class PinningSyncBackend(httpcore.SyncBackend):
         # Connect directly to the validated IP literal
         last_error = None
         for family, ip_str, target_port in target_ips:
+            effective_timeout = timeout
+            if self._deadline is not None:
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpcore.ConnectTimeout("Total URL fetch deadline exceeded.")
+                effective_timeout = remaining if timeout is None else min(timeout, remaining)
             try:
                 # Passing ip_str to super().connect_tcp establishes the socket directly to the IP literal
-                return super().connect_tcp(
+                stream = super().connect_tcp(
                     host=ip_str,
                     port=target_port,
-                    timeout=timeout,
+                    timeout=effective_timeout,
                     local_address=local_address,
                     socket_options=socket_options,
                 )
+                if self._deadline is not None:
+                    return DeadlineNetworkStream(stream, self._deadline)
+                return stream
             except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
                 last_error = exc
                 continue
@@ -387,9 +511,10 @@ class PinningTransport(httpx.BaseTransport):
         self,
         backend: PinningSyncBackend | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        deadline: float | None = None,
     ):
         super().__init__()
-        self._backend = backend or PinningSyncBackend()
+        self._backend = backend or PinningSyncBackend(deadline=deadline)
         self._ssl_context = ssl_context or ssl.create_default_context()
         self._pool = httpcore.ConnectionPool(
             ssl_context=self._ssl_context,
@@ -417,10 +542,17 @@ class PinningTransport(httpx.BaseTransport):
             resp = self._pool.handle_request(req)
         except SSRFError:
             raise
-        except (httpcore.ConnectTimeout, httpcore.ReadTimeout) as e:
+        except (
+            httpcore.ConnectTimeout,
+            httpcore.ReadTimeout,
+            httpcore.WriteTimeout,
+            httpcore.PoolTimeout,
+        ) as e:
+            logger.warning("URL fetch timed out (%s): %s", type(e).__name__, e)
             raise URLTimeoutError("Request timed out while connecting to server.") from e
         except (httpcore.ConnectError, httpcore.NetworkError) as e:
-            raise URLFetchError(f"Network error while connecting to server: {e}") from e
+            logger.warning("URL fetch network error (%s): %s", type(e).__name__, e)
+            raise URLFetchError("Failed to connect to the target website.") from e
 
         return httpx.Response(
             status_code=resp.status,
@@ -451,8 +583,9 @@ def fetch_job_url(
     """
     current_url = url_str.strip()
     redirect_count = 0
+    deadline = time.monotonic() + timeout_total
     timeout_config = httpx.Timeout(timeout_total, connect=timeout_connect, read=timeout_read)
-    active_transport = transport or PinningTransport()
+    active_transport = transport or PinningTransport(deadline=deadline)
 
     try:
         with httpx.Client(
@@ -463,13 +596,23 @@ def fetch_job_url(
             headers={"User-Agent": "AIJobScamDetector/1.0 (Job Verification Bot)"},
         ) as client:
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise URLTimeoutError("Request timed out while retrieving webpage.")
+
+                hop_timeout = httpx.Timeout(
+                    remaining,
+                    connect=min(timeout_connect, remaining),
+                    read=min(timeout_read, remaining),
+                )
+
                 scheme, host, port, path = validate_url_syntax(current_url)
                 formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
                 canonical_target = f"{scheme}://{formatted_host}:{port}{path}" if (
                     (scheme == "http" and port != 80) or (scheme == "https" and port != 443)
                 ) else f"{scheme}://{formatted_host}{path}"
 
-                request = client.build_request("GET", canonical_target)
+                request = client.build_request("GET", canonical_target, timeout=hop_timeout)
                 response = client.send(request, stream=True)
 
                 try:
@@ -498,8 +641,6 @@ def fetch_job_url(
 
                     raw_ct = response.headers.get("content-type", "")
                     content_type = raw_ct.lower().split(";")[0].strip()
-                    if not content_type:
-                        content_type = "text/html"
 
                     # Parse declared charset if present
                     declared_charset: str | None = None
@@ -510,7 +651,12 @@ def fetch_job_url(
                                 declared_charset = kv[1].strip().strip("'\"").strip()
                                 break
 
-                    if content_type not in ALLOWED_CONTENT_TYPES and not content_type.startswith("text/"):
+                    if not content_type:
+                        raise URLContentTypeError(
+                            "Unsupported page content type (missing Content-Type header). Only HTML and plain text pages can be scanned."
+                        )
+
+                    if content_type not in ALLOWED_CONTENT_TYPES:
                         raise URLContentTypeError(
                             f"Unsupported page content type '{content_type}'. Only HTML and plain text pages can be scanned."
                         )
@@ -518,12 +664,17 @@ def fetch_job_url(
                     total_bytes = 0
                     chunks: list[bytes] = []
                     for chunk in response.iter_bytes(chunk_size=8192):
+                        if time.monotonic() >= deadline:
+                            raise URLTimeoutError("Request timed out while retrieving webpage.")
                         total_bytes += len(chunk)
                         if total_bytes > max_bytes:
                             raise URLSizeLimitError(
                                 f"Webpage exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MiB."
                             )
                         chunks.append(chunk)
+
+                    if time.monotonic() >= deadline:
+                        raise URLTimeoutError("Request timed out while retrieving webpage.")
 
                     raw_body = b"".join(chunks)
 
@@ -533,9 +684,11 @@ def fetch_job_url(
                 extracted_text = extract_readable_text(raw_body, content_type, charset=declared_charset)
                 return extracted_text, current_url
 
-    except httpx.TimeoutException as exc:
+    except (httpx.TimeoutException, httpcore.TimeoutException) as exc:
+        logger.warning("URL fetch timed out (%s): %s", type(exc).__name__, exc)
         raise URLTimeoutError("Request timed out while retrieving webpage.") from exc
     except (SSRFError, URLFetchError):
         raise
     except Exception as exc:
-        raise URLFetchError(f"Failed to fetch webpage: {exc}") from exc
+        logger.warning("Unexpected error fetching URL (%s): %s", type(exc).__name__, exc)
+        raise URLFetchError("Failed to retrieve the webpage. Please check the URL and try again.") from exc
