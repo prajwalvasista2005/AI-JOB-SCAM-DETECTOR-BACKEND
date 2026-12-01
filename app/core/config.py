@@ -3,7 +3,7 @@ import ipaddress
 import math
 import urllib.parse
 from typing import Any
-from pydantic import field_validator, model_validator
+from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import redis.connection
 
@@ -88,6 +88,31 @@ class Settings(BaseSettings):
     URL_FETCH_MAX_REDIRECTS: int = 3
     URL_FETCH_MAX_TEXT_LENGTH: int = 50000
     URL_FETCH_MIN_TEXT_LENGTH: int = 10
+
+    # Image Ingestion Settings
+    IMAGE_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MiB
+    IMAGE_MAX_PIXELS: int = 25_000_000  # 25 megapixels
+    IMAGE_MAX_DIMENSION: int = 8192  # 8192 px max width or height
+
+    @field_validator("IMAGE_MAX_BYTES", "IMAGE_MAX_PIXELS", "IMAGE_MAX_DIMENSION", mode="before")
+    @classmethod
+    def validate_image_limits(cls, v: Any, info: ValidationInfo) -> int:
+        field_name = info.field_name
+        if isinstance(v, bool):
+            raise ValueError(f"{field_name} must be an integer, not a boolean")
+        if isinstance(v, str):
+            try:
+                int_val = int(v.strip())
+            except ValueError:
+                raise ValueError(f"{field_name} must be an integer")
+            if int_val < 1:
+                raise ValueError(f"{field_name} must be at least 1")
+            return int_val
+        if isinstance(v, int):
+            if v < 1:
+                raise ValueError(f"{field_name} must be at least 1")
+            return v
+        raise ValueError(f"{field_name} must be an integer")
 
     @field_validator("TRUSTED_PROXIES", mode="before")
     @classmethod

@@ -7668,5 +7668,448 @@ class TestJwtSecretKeyValidation(unittest.TestCase):
             self.assertEqual(decoded["sub"], "42")
 
 
+class TestImageValidation(unittest.TestCase):
+    """Stage 5B.2: Secure in-memory image validation and sanitization tests."""
+
+    @staticmethod
+    def _make_image_bytes(
+        fmt: str,
+        size: tuple[int, int] = (64, 48),
+        mode: str = "RGB",
+        **save_kwargs,
+    ) -> bytes:
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        color = (12, 120, 210, 200) if mode == "RGBA" else (12, 120, 210)
+        img = Image.new(mode, size, color)
+        img.save(buf, format=fmt, **save_kwargs)
+        return buf.getvalue()
+
+    def test_valid_png_jpeg_and_webp_accepted_and_reencoded(self):
+        from PIL import Image
+        import io
+        from app.services.image_ocr_service import SanitizedImage, validate_and_sanitize_image
+
+        cases = [
+            ("PNG", "image/png", "RGBA"),
+            ("JPEG", "image/jpeg", "RGB"),
+            ("WEBP", "image/webp", "RGB"),
+        ]
+        for fmt, mime, mode in cases:
+            with self.subTest(fmt=fmt):
+                raw = self._make_image_bytes(fmt, size=(80, 60), mode=mode)
+                result = validate_and_sanitize_image(raw, mime)
+                self.assertIsInstance(result, SanitizedImage)
+                self.assertEqual(result.mime_type, mime)
+                self.assertEqual(result.format_name, fmt)
+                self.assertEqual((result.width, result.height), (80, 60))
+                with Image.open(io.BytesIO(result.data)) as out_img:
+                    self.assertEqual(out_img.format, fmt)
+                    self.assertEqual(out_img.size, (80, 60))
+
+    def test_empty_image_bytes_rejected(self):
+        from app.services.image_ocr_service import InvalidImageError, validate_and_sanitize_image
+
+        with self.assertRaises(InvalidImageError) as ctx:
+            validate_and_sanitize_image(b"", "image/png")
+        self.assertIn("empty", str(ctx.exception).lower())
+
+    def test_oversized_payload_rejected(self):
+        from app.services.image_ocr_service import ImageLimitError, validate_and_sanitize_image
+
+        raw = self._make_image_bytes("PNG", size=(32, 32))
+        with self.assertRaises(ImageLimitError) as ctx:
+            validate_and_sanitize_image(raw, "image/png", max_bytes=len(raw) - 1)
+        self.assertIn("maximum allowed upload size", str(ctx.exception))
+
+    def test_unsupported_mime_types_rejected(self):
+        from app.services.image_ocr_service import UnsupportedImageFormatError, validate_and_sanitize_image
+
+        raw = self._make_image_bytes("PNG")
+        for mime in ("image/gif", "image/svg+xml", "application/pdf", "text/plain", ""):
+            with self.subTest(mime=mime):
+                with self.assertRaises(UnsupportedImageFormatError):
+                    validate_and_sanitize_image(raw, mime)
+
+    def test_mime_signature_mismatch_rejected(self):
+        from app.services.image_ocr_service import UnsupportedImageFormatError, validate_and_sanitize_image
+
+        png_bytes = self._make_image_bytes("PNG")
+        jpeg_bytes = self._make_image_bytes("JPEG")
+        webp_bytes = self._make_image_bytes("WEBP")
+
+        for raw, declared in (
+            (png_bytes, "image/jpeg"),
+            (jpeg_bytes, "image/png"),
+            (webp_bytes, "image/jpeg"),
+        ):
+            with self.subTest(declared=declared):
+                with self.assertRaises(UnsupportedImageFormatError) as ctx:
+                    validate_and_sanitize_image(raw, declared)
+                self.assertIn("does not match", str(ctx.exception))
+
+    def test_corrupted_and_truncated_images_rejected(self):
+        from app.services.image_ocr_service import (
+            InvalidImageError,
+            UnsupportedImageFormatError,
+            validate_and_sanitize_image,
+        )
+
+        # Valid PNG header followed by garbage bytes
+        corrupted_png = b"\x89PNG\r\n\x1a\n" + b"corrupted-payload-bytes" * 4
+        with self.assertRaises(InvalidImageError):
+            validate_and_sanitize_image(corrupted_png, "image/png")
+
+        # Valid JPEG truncated before EOI/data completion
+        valid_jpeg = self._make_image_bytes("JPEG", size=(120, 120))
+        truncated_jpeg = valid_jpeg[: len(valid_jpeg) // 3]
+        with self.assertRaises(InvalidImageError):
+            validate_and_sanitize_image(truncated_jpeg, "image/jpeg")
+
+        # Unrecognized random bytes
+        with self.assertRaises(UnsupportedImageFormatError):
+            validate_and_sanitize_image(b"not-an-image-at-all", "image/png")
+
+    def test_excessive_pixel_count_and_dimensions_rejected(self):
+        from app.services.image_ocr_service import ImageLimitError, validate_and_sanitize_image
+
+        raw = self._make_image_bytes("PNG", size=(100, 100))
+        with self.assertRaises(ImageLimitError) as ctx_px:
+            validate_and_sanitize_image(raw, "image/png", max_pixels=9999)
+        self.assertIn("pixel limit", str(ctx_px.exception))
+
+        wide = self._make_image_bytes("PNG", size=(120, 10))
+        with self.assertRaises(ImageLimitError) as ctx_w:
+            validate_and_sanitize_image(wide, "image/png", max_dimension=100)
+        self.assertIn("dimensions", str(ctx_w.exception))
+
+        tall = self._make_image_bytes("PNG", size=(10, 120))
+        with self.assertRaises(ImageLimitError) as ctx_h:
+            validate_and_sanitize_image(tall, "image/png", max_dimension=100)
+        self.assertIn("dimensions", str(ctx_h.exception))
+
+    def test_decompression_bomb_warning_and_error_rejected(self):
+        from PIL import Image
+        from app.services.image_ocr_service import ImageLimitError, validate_and_sanitize_image
+
+        raw = self._make_image_bytes("PNG", size=(32, 32))
+        with patch("app.services.image_ocr_service.Image.open", side_effect=Image.DecompressionBombError("bomb")):
+            with self.assertRaises(ImageLimitError) as ctx:
+                validate_and_sanitize_image(raw, "image/png")
+            self.assertNotIn("bomb", str(ctx.exception))
+
+        with patch("app.services.image_ocr_service.Image.open") as mock_open:
+            def raise_bomb_warning(*args, **kwargs):
+                warnings.warn("Image size exceeds limit", Image.DecompressionBombWarning)
+                raise AssertionError("DecompressionBombWarning should have been escalated to error")
+
+            import warnings
+            mock_open.side_effect = raise_bomb_warning
+            with self.assertRaises(ImageLimitError):
+                validate_and_sanitize_image(raw, "image/png")
+
+    def test_animated_webp_rejected(self):
+        import io
+        from PIL import Image
+        from app.services.image_ocr_service import UnsupportedImageFormatError, validate_and_sanitize_image
+
+        f1 = Image.new("RGB", (32, 32), (255, 0, 0))
+        f2 = Image.new("RGB", (32, 32), (0, 255, 0))
+        buf = io.BytesIO()
+        f1.save(buf, format="WEBP", save_all=True, append_images=[f2], duration=100, loop=0)
+
+        with self.assertRaises(UnsupportedImageFormatError) as ctx:
+            validate_and_sanitize_image(buf.getvalue(), "image/webp")
+        self.assertIn("Animated images are not supported", str(ctx.exception))
+
+    def test_metadata_stripped_during_reencoding(self):
+        import io
+        from PIL import Image, PngImagePlugin
+        from app.services.image_ocr_service import validate_and_sanitize_image
+
+        # 1. PNG tEXt chunk stripped
+        png_buf = io.BytesIO()
+        png_info = PngImagePlugin.PngInfo()
+        png_info.add_text("Author", "SecretInternalUser")
+        png_info.add_text("Comment", "ConfidentialMetadata")
+        Image.new("RGB", (40, 40), (10, 20, 30)).save(png_buf, format="PNG", pnginfo=png_info)
+        sanitized_png = validate_and_sanitize_image(png_buf.getvalue(), "image/png")
+        self.assertNotIn(b"SecretInternalUser", sanitized_png.data)
+        self.assertNotIn(b"ConfidentialMetadata", sanitized_png.data)
+
+        # 2. JPEG EXIF stripped
+        jpeg_buf = io.BytesIO()
+        exif = Image.Exif()
+        exif[0x010E] = "SensitiveCameraNote"
+        Image.new("RGB", (40, 40), (10, 20, 30)).save(jpeg_buf, format="JPEG", exif=exif)
+        sanitized_jpeg = validate_and_sanitize_image(jpeg_buf.getvalue(), "image/jpeg")
+        self.assertNotIn(b"SensitiveCameraNote", sanitized_jpeg.data)
+        with Image.open(io.BytesIO(sanitized_jpeg.data)) as clean_jpeg:
+            self.assertEqual(len(clean_jpeg.getexif()), 0)
+
+    def test_sanitized_errors_do_not_leak_internal_details(self):
+        from PIL import UnidentifiedImageError
+        from app.services.image_ocr_service import InvalidImageError, validate_and_sanitize_image
+
+        raw = self._make_image_bytes("PNG", size=(20, 20))
+        with patch(
+            "app.services.image_ocr_service.Image.open",
+            side_effect=UnidentifiedImageError("/tmp/secret_path/decoder_internal_trace"),
+        ):
+            with self.assertRaises(InvalidImageError) as ctx:
+                validate_and_sanitize_image(raw, "image/png")
+            self.assertNotIn("/tmp/secret_path", str(ctx.exception))
+            self.assertNotIn("decoder_internal_trace", str(ctx.exception))
+
+    def test_exif_rotated_jpeg_transposed_and_exif_stripped(self):
+        import io
+        from PIL import Image
+        from app.services.image_ocr_service import validate_and_sanitize_image
+
+        # Create a 20x10 JPEG where top half is red and bottom half is blue,
+        # then tag it with EXIF Orientation=6 (90 deg CW -> 10x20, red on right, blue on left).
+        img = Image.new("RGB", (20, 10), (0, 0, 255))
+        for y in range(5):
+            for x in range(20):
+                img.putpixel((x, y), (255, 0, 0))
+        exif = Image.Exif()
+        exif[0x0112] = 6  # Orientation: Rotate 90 CW
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=95, exif=exif)
+
+        result = validate_and_sanitize_image(buf.getvalue(), "image/jpeg")
+        self.assertEqual((result.width, result.height), (10, 20))
+        with Image.open(io.BytesIO(result.data)) as out_img:
+            self.assertEqual(out_img.size, (10, 20))
+            self.assertEqual(len(out_img.getexif()), 0)
+            left_px = out_img.getpixel((2, 10))
+            right_px = out_img.getpixel((7, 10))
+            self.assertGreater(left_px[2], 200)   # blue on left
+            self.assertGreater(right_px[0], 200)  # red on right
+
+    def test_transparency_preserved_for_png_palette_trns_and_webp(self):
+        import io
+        from PIL import Image
+        from app.services.image_ocr_service import validate_and_sanitize_image
+
+        # 1. RGBA PNG
+        rgba_png = Image.new("RGBA", (8, 8), (10, 200, 30, 255))
+        rgba_png.putpixel((0, 0), (0, 0, 0, 0))
+        buf = io.BytesIO()
+        rgba_png.save(buf, format="PNG")
+        res_rgba = validate_and_sanitize_image(buf.getvalue(), "image/png")
+        with Image.open(io.BytesIO(res_rgba.data)) as out_img:
+            self.assertEqual(out_img.mode, "RGBA")
+            self.assertEqual(out_img.getpixel((0, 0))[3], 0)
+            self.assertEqual(out_img.getpixel((4, 4)), (10, 200, 30, 255))
+
+        # 2. Palette PNG with transparency
+        p_img = Image.new("P", (8, 8), 1)
+        p_img.putpalette([0, 0, 0, 20, 140, 220] + [0, 0, 0] * 254)
+        p_img.putpixel((0, 0), 0)
+        p_buf = io.BytesIO()
+        p_img.save(p_buf, format="PNG", transparency=0)
+        res_p = validate_and_sanitize_image(p_buf.getvalue(), "image/png")
+        with Image.open(io.BytesIO(res_p.data)) as out_img:
+            self.assertEqual(out_img.mode, "RGBA")
+            self.assertEqual(out_img.getpixel((0, 0))[3], 0)
+            self.assertEqual(out_img.getpixel((4, 4)), (20, 140, 220, 255))
+
+        # 3. L and RGB PNG with tRNS transparency
+        for mode, bg, transparent_val in [
+            ("L", 200, 50),
+            ("RGB", (30, 160, 210), (1, 2, 3)),
+        ]:
+            with self.subTest(mode=mode):
+                t_img = Image.new(mode, (8, 8), bg)
+                t_img.putpixel((0, 0), transparent_val)
+                t_buf = io.BytesIO()
+                t_img.save(t_buf, format="PNG", transparency=transparent_val)
+                res_t = validate_and_sanitize_image(t_buf.getvalue(), "image/png")
+                with Image.open(io.BytesIO(res_t.data)) as out_img:
+                    self.assertEqual(out_img.mode, "RGBA")
+                    self.assertEqual(out_img.getpixel((0, 0))[3], 0)
+                    self.assertEqual(out_img.getpixel((4, 4))[3], 255)
+
+        # 4. WebP with alpha
+        webp_rgba = Image.new("RGBA", (8, 8), (40, 180, 90, 255))
+        webp_rgba.putpixel((0, 0), (0, 0, 0, 0))
+        w_buf = io.BytesIO()
+        webp_rgba.save(w_buf, format="WEBP", lossless=True)
+        res_webp = validate_and_sanitize_image(w_buf.getvalue(), "image/webp")
+        with Image.open(io.BytesIO(res_webp.data)) as out_img:
+            self.assertEqual(out_img.mode, "RGBA")
+            self.assertEqual(out_img.getpixel((0, 0))[3], 0)
+            self.assertEqual(out_img.getpixel((4, 4))[3], 255)
+
+    def test_mime_normalization_case_and_parameters(self):
+        from app.services.image_ocr_service import (
+            UnsupportedImageFormatError,
+            validate_and_sanitize_image,
+        )
+
+        png_bytes = self._make_image_bytes("PNG")
+        jpeg_bytes = self._make_image_bytes("JPEG")
+        webp_bytes = self._make_image_bytes("WEBP")
+
+        self.assertEqual(validate_and_sanitize_image(png_bytes, "IMAGE/PNG").mime_type, "image/png")
+        self.assertEqual(
+            validate_and_sanitize_image(jpeg_bytes, "Image/Jpeg; charset=binary").mime_type,
+            "image/jpeg",
+        )
+        self.assertEqual(
+            validate_and_sanitize_image(webp_bytes, " image/webp ; q=0.9 ").mime_type,
+            "image/webp",
+        )
+
+        for bad_mime in ("image/pngx", "image/", "; charset=utf-8", "image/pjpeg"):
+            with self.subTest(bad_mime=bad_mime):
+                with self.assertRaises(UnsupportedImageFormatError):
+                    validate_and_sanitize_image(png_bytes, bad_mime)
+
+    def test_animated_png_apng_rejected(self):
+        import io
+        from PIL import Image
+        from app.services.image_ocr_service import (
+            UnsupportedImageFormatError,
+            validate_and_sanitize_image,
+        )
+
+        f1 = Image.new("RGB", (16, 16), (255, 0, 0))
+        f2 = Image.new("RGB", (16, 16), (0, 255, 0))
+        buf = io.BytesIO()
+        f1.save(buf, format="PNG", save_all=True, append_images=[f2], duration=100, loop=0)
+
+        with self.assertRaises(UnsupportedImageFormatError) as ctx:
+            validate_and_sanitize_image(buf.getvalue(), "image/png")
+        self.assertIn("Animated images are not supported", str(ctx.exception))
+
+    def test_image_config_limits_reject_zero_and_negative(self):
+        from pydantic import ValidationError
+        from app.core.config import Settings
+
+        for field in ("IMAGE_MAX_BYTES", "IMAGE_MAX_PIXELS", "IMAGE_MAX_DIMENSION"):
+            for bad_val in (0, -1, "0", "-5", True):
+                with self.subTest(field=field, bad_val=bad_val):
+                    with self.assertRaises(ValidationError):
+                        Settings(
+                            _env_file=None,
+                            DATABASE_URL="sqlite:///:memory:",
+                            SECRET_KEY="test-secret",
+                            GEMINI_API_KEY="k",
+                            ENVIRONMENT="development",
+                            **{field: bad_val},
+                        )
+
+    def test_oversized_bytearray_rejected_before_copy(self):
+        import tracemalloc
+        from app.services.image_ocr_service import ImageLimitError, validate_and_sanitize_image
+
+        valid_png = self._make_image_bytes("PNG", size=(16, 16))
+        valid_ba = bytearray(valid_png)
+        res = validate_and_sanitize_image(valid_ba, "image/png")
+        self.assertEqual(res.format_name, "PNG")
+
+        oversized_ba = bytearray(2 * 1024 * 1024)
+        oversized_ba[: len(valid_png)] = valid_png
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ImageLimitError):
+                validate_and_sanitize_image(oversized_ba, "image/png", max_bytes=1024)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertLess(peak_bytes, 64 * 1024)
+
+    def test_real_pillow_bomb_warning_and_concurrent_filter_restoration(self):
+        import concurrent.futures
+        import warnings
+        from PIL import Image
+        from app.services.image_ocr_service import ImageLimitError, validate_and_sanitize_image
+
+        # 15x10 = 150 pixels triggers DecompressionBombWarning (not Error) when MAX_IMAGE_PIXELS=100.
+        bomb_png = self._make_image_bytes("PNG", size=(15, 10))
+        valid_png = self._make_image_bytes("PNG", size=(8, 8))
+        filters_before = list(warnings.filters)
+
+        with patch.object(Image, "MAX_IMAGE_PIXELS", 100):
+            with self.assertRaises(ImageLimitError):
+                validate_and_sanitize_image(bomb_png, "image/png")
+            self.assertEqual(warnings.filters, filters_before)
+
+            def worker(idx: int):
+                if idx % 2 == 0:
+                    try:
+                        validate_and_sanitize_image(bomb_png, "image/png")
+                        return False
+                    except ImageLimitError:
+                        return True
+                res = validate_and_sanitize_image(valid_png, "image/png")
+                return res.format_name == "PNG"
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                outcomes = list(pool.map(worker, range(32)))
+
+        self.assertTrue(all(outcomes))
+        self.assertEqual(warnings.filters, filters_before)
+
+    def test_sanitized_output_exceeding_max_bytes_rejected_during_encoding(self):
+        import io
+        from PIL import Image
+        from app.services.image_ocr_service import (
+            ImageLimitError,
+            _BoundedBytesIO,
+            validate_and_sanitize_image,
+        )
+
+        # Build a patterned 96x96 JPEG at low quality so input < 2 KiB,
+        # while re-encoding at quality=92 would exceed max_bytes.
+        img = Image.new("RGB", (96, 96))
+        for y in range(96):
+            for x in range(96):
+                img.putpixel((x, y), ((x * 37) % 256, (y * 53) % 256, ((x + y) * 19) % 256))
+        in_buf = io.BytesIO()
+        img.save(in_buf, format="JPEG", quality=10)
+        low_q_jpeg = in_buf.getvalue()
+
+        # Input fits within max_bytes, but quality=92 re-encoding would exceed it.
+        tight_limit = len(low_q_jpeg) + 10
+        created_buffers: list[_BoundedBytesIO] = []
+        orig_cls = _BoundedBytesIO
+
+        def tracking_buffer(limit: int) -> _BoundedBytesIO:
+            buf = orig_cls(limit)
+            created_buffers.append(buf)
+            return buf
+
+        with patch("app.services.image_ocr_service._BoundedBytesIO", side_effect=tracking_buffer):
+            with self.assertRaises(ImageLimitError) as ctx:
+                validate_and_sanitize_image(low_q_jpeg, "image/jpeg", max_bytes=tight_limit)
+        self.assertIn("Sanitized image exceeds maximum allowed size", str(ctx.exception))
+        self.assertEqual(len(created_buffers), 1)
+        self.assertTrue(created_buffers[0].closed)
+
+        # Verify _BoundedBytesIO never grows beyond max_bytes and handles seek/overwrite.
+        b = _BoundedBytesIO(10)
+        b.write(b"12345678")
+        b.seek(2)
+        b.write(b"abcd")  # end_pos = 6 <= 10
+        self.assertEqual(b.getvalue(), b"12abcd78")
+        with self.assertRaises(ImageLimitError):
+            b.write(b"12345")  # end_pos = 11 > 10
+        self.assertEqual(b.getvalue(), b"12abcd78")
+        self.assertLessEqual(len(b.getvalue()), 10)
+        b.close()
+
+        # Normal image with sufficient max_bytes sanitizes and reopens cleanly.
+        ok_res = validate_and_sanitize_image(low_q_jpeg, "image/jpeg", max_bytes=64 * 1024)
+        self.assertLessEqual(len(ok_res.data), 64 * 1024)
+        with Image.open(io.BytesIO(ok_res.data)) as clean_out:
+            clean_out.verify()
+
+
 if __name__ == "__main__":
     unittest.main()
