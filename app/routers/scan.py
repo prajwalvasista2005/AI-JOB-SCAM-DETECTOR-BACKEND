@@ -40,12 +40,13 @@ _UPLOAD_READ_CHUNK_SIZE = 64 * 1024  # 64 KiB
 def _read_bounded_upload_bytes(
     upload_file: UploadFile,
     *,
-    max_bytes: int = settings.IMAGE_MAX_BYTES,
+    max_bytes: int | None = None,
 ) -> bytes:
     """
     Reads an uploaded file in bounded 64 KiB chunks, aborting immediately if the
     payload exceeds max_bytes, and always closes the underlying file handle.
     """
+    max_bytes = settings.IMAGE_MAX_BYTES if max_bytes is None else max_bytes
     chunks: list[bytes] = []
     total_bytes = 0
     try:

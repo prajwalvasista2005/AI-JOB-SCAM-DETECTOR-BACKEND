@@ -194,15 +194,19 @@ def validate_and_sanitize_image(
     image_bytes: bytes,
     declared_mime_type: str,
     *,
-    max_bytes: int = settings.IMAGE_MAX_BYTES,
-    max_pixels: int = settings.IMAGE_MAX_PIXELS,
-    max_dimension: int = settings.IMAGE_MAX_DIMENSION,
+    max_bytes: int | None = None,
+    max_pixels: int | None = None,
+    max_dimension: int | None = None,
 ) -> SanitizedImage:
     """
     Validates raw image bytes and declared MIME type strictly in memory,
     enforces size/dimension/decompression-bomb/animation limits, strips
     metadata, and re-encodes into a clean PNG, JPEG, or WebP payload.
     """
+    max_bytes = settings.IMAGE_MAX_BYTES if max_bytes is None else max_bytes
+    max_pixels = settings.IMAGE_MAX_PIXELS if max_pixels is None else max_pixels
+    max_dimension = settings.IMAGE_MAX_DIMENSION if max_dimension is None else max_dimension
+
     if not isinstance(image_bytes, (bytes, bytearray)) or len(image_bytes) == 0:
         raise InvalidImageError("Uploaded image is empty.")
 
@@ -481,8 +485,8 @@ def _validate_ocr_response_completion(
 def _normalize_ocr_text(
     raw_text: str,
     *,
-    min_text_length: int = settings.IMAGE_OCR_MIN_TEXT_LENGTH,
-    max_text_length: int = settings.IMAGE_OCR_MAX_TEXT_LENGTH,
+    min_text_length: int | None = None,
+    max_text_length: int | None = None,
 ) -> str:
     """
     Normalizes OCR-transcribed text for safe downstream scanning:
@@ -493,6 +497,12 @@ def _normalize_ocr_text(
     - Truncates safely to max_text_length (capped at 50000 characters)
     - Enforces minimum non-whitespace character threshold
     """
+    min_text_length = (
+        settings.IMAGE_OCR_MIN_TEXT_LENGTH if min_text_length is None else min_text_length
+    )
+    max_text_length = (
+        settings.IMAGE_OCR_MAX_TEXT_LENGTH if max_text_length is None else max_text_length
+    )
     validated_min, validated_max = _validate_ocr_text_bounds(
         min_text_length,
         max_text_length,
@@ -532,10 +542,10 @@ def _normalize_ocr_text(
 def extract_text_from_image(
     sanitized_image: SanitizedImage,
     *,
-    timeout_ms: int = settings.GEMINI_REQUEST_TIMEOUT_MS,
-    min_text_length: int = settings.IMAGE_OCR_MIN_TEXT_LENGTH,
-    max_text_length: int = settings.IMAGE_OCR_MAX_TEXT_LENGTH,
-    max_output_tokens: int = settings.IMAGE_OCR_MAX_OUTPUT_TOKENS,
+    timeout_ms: int | None = None,
+    min_text_length: int | None = None,
+    max_text_length: int | None = None,
+    max_output_tokens: int | None = None,
 ) -> str:
     """
     Extracts readable text from a validated SanitizedImage using the shared Gemini client.
@@ -551,6 +561,19 @@ def extract_text_from_image(
         raise UnsupportedImageFormatError(
             "Unsupported sanitized image MIME type for OCR extraction."
         )
+
+    timeout_ms = (
+        settings.GEMINI_REQUEST_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    )
+    min_text_length = (
+        settings.IMAGE_OCR_MIN_TEXT_LENGTH if min_text_length is None else min_text_length
+    )
+    max_text_length = (
+        settings.IMAGE_OCR_MAX_TEXT_LENGTH if max_text_length is None else max_text_length
+    )
+    max_output_tokens = (
+        settings.IMAGE_OCR_MAX_OUTPUT_TOKENS if max_output_tokens is None else max_output_tokens
+    )
 
     timeout_ms = _validate_positive_int("timeout_ms", timeout_ms)
     max_output_tokens = _validate_positive_int("max_output_tokens", max_output_tokens)
