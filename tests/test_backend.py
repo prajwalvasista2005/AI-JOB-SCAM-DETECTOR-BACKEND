@@ -8171,6 +8171,16 @@ class TestImageOCRConfigValidation(unittest.TestCase):
 class TestImageOCRService(unittest.TestCase):
     """Unit tests for Stage 5B.3 isolated Gemini OCR extraction service."""
 
+    def setUp(self):
+        import logging
+
+        self._ocr_logger = logging.getLogger("app.services.image_ocr_service")
+        self._orig_ocr_logger_disabled = self._ocr_logger.disabled
+        self._ocr_logger.disabled = False
+
+    def tearDown(self):
+        self._ocr_logger.disabled = self._orig_ocr_logger_disabled
+
     def _make_sanitized_image(self, fmt: str = "PNG"):
         import io
         from PIL import Image
@@ -8696,6 +8706,460 @@ class TestImageOCRService(unittest.TestCase):
         mock_get_client.return_value.models.generate_content.side_effect = TypeError("bug in caller")
         with self.assertRaises(TypeError):
             extract_text_from_image(sanitized)
+
+
+class TestImageScanIntegration(unittest.TestCase):
+    """Stage 5B.4 tests for create_image_scan() and POST /scan/image integration."""
+
+    def setUp(self):
+        from sqlalchemy.pool import StaticPool
+        from app.core.dependencies import get_db
+        from app.core.rate_limit import limiter
+        from app.core.auth import create_access_token
+        from app.main import app
+
+        self.engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=self.engine)
+        self.SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
+        self.db = self.SessionLocal()
+
+        self.user = create_user(
+            UserCreate(email="imagescan@test.com", password="Password123!"),
+            self.db,
+        )
+        token = create_access_token(self.user.id)
+        self.headers = {"Authorization": f"Bearer {token}"}
+
+        def override_get_db():
+            db = self.SessionLocal()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        self._orig_overrides = dict(app.dependency_overrides)
+        app.dependency_overrides[get_db] = override_get_db
+        limiter.reset()
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        from app.core.rate_limit import limiter
+        from app.main import app
+
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(self._orig_overrides)
+        limiter.reset()
+        self.db.close()
+        Base.metadata.drop_all(bind=self.engine)
+        self.engine.dispose()
+
+    def _make_image_bytes(self, fmt: str = "PNG") -> tuple[bytes, str, str]:
+        import io
+        from PIL import Image
+
+        mime_map = {
+            "PNG": ("image/png", "poster.png"),
+            "JPEG": ("image/jpeg", "poster.jpg"),
+            "WEBP": ("image/webp", "poster.webp"),
+        }
+        img = Image.new("RGB", (64, 48), color=(235, 240, 245))
+        buf = io.BytesIO()
+        img.save(buf, format=fmt)
+        mime, filename = mime_map[fmt]
+        return buf.getvalue(), mime, filename
+
+    def _gemini_analysis_ok(self, risk_score: int = 15):
+        return {
+            "risk_score": risk_score,
+            "explanation": "Standard recruitment poster with no clear scam indicators.",
+            "indicators": [],
+            "job_details": {
+                "company_name": "Acme Corp",
+                "job_title": "Backend Engineer",
+                "salary": "$120,000/yr",
+                "location": "Remote",
+                "employment_type": "Full-time",
+                "experience_required": "3+ years",
+                "education_required": None,
+                "application_method": "Official portal",
+                "application_url": "https://acme.example/careers",
+            },
+        }
+
+    # --- Service-layer tests ---
+
+    @patch("app.services.scan_services.analyze_job_content")
+    @patch("app.services.scan_services.analyze_job_posting")
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    def test_create_image_scan_success_runs_canonical_pipeline_once(
+        self,
+        mock_ocr,
+        mock_detect,
+        mock_analyze,
+    ):
+        from app.services.detection.service import analyze_job_posting as real_analyze
+        from app.services.scan_services import create_image_scan
+
+        extracted = "Hiring Backend Engineer at Acme Corp. Pay $50 registration fee to apply."
+        mock_ocr.return_value = extracted
+        mock_detect.side_effect = real_analyze
+        mock_analyze.return_value = self._gemini_analysis_ok(risk_score=20)
+
+        raw_bytes, mime, _ = self._make_image_bytes("PNG")
+        scan = create_image_scan(raw_bytes, mime, self.user.id, self.db)
+
+        self.assertEqual(scan.input_type, "image")
+        self.assertEqual(scan.content, extracted)
+        self.assertEqual(scan.analysis_mode, "ai_assisted")
+        self.assertGreaterEqual(scan.risk_score, 60)
+        self.assertEqual(scan.verdict, "High Risk")
+        mock_ocr.assert_called_once()
+        mock_detect.assert_called_once_with(extracted)
+        mock_analyze.assert_called_once_with(extracted)
+
+        persisted = get_scan_by_id(scan.id, self.user.id, self.db)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted.input_type, "image")
+        self.assertEqual(persisted.content, extracted)
+
+    @patch("app.services.url_fetch_service.fetch_job_url")
+    @patch("app.services.scan_services.analyze_job_content")
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    def test_create_image_scan_ocr_url_or_image_filename_not_misrouted(
+        self,
+        mock_ocr,
+        mock_analyze,
+        mock_fetch_url,
+    ):
+        from app.services.scan_services import create_image_scan
+
+        raw_bytes, mime, _ = self._make_image_bytes("PNG")
+        mock_analyze.return_value = self._gemini_analysis_ok(risk_score=10)
+
+        for tricky_text in (
+            "https://jobs.example.com/openings/backend-engineer",
+            "job_poster_2026.png",
+        ):
+            with self.subTest(tricky_text=tricky_text):
+                mock_ocr.return_value = tricky_text
+                scan = create_image_scan(raw_bytes, mime, self.user.id, self.db)
+                self.assertEqual(scan.input_type, "image")
+                self.assertEqual(scan.content, tricky_text)
+
+        mock_fetch_url.assert_not_called()
+
+    @patch("app.services.scan_services.analyze_job_content")
+    @patch("app.services.scan_services.analyze_job_posting")
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    def test_create_image_scan_validation_failure_prevents_ocr_and_persistence(
+        self,
+        mock_ocr,
+        mock_detect,
+        mock_analyze,
+    ):
+        from app.services.image_ocr_service import UnsupportedImageFormatError
+        from app.services.scan_services import create_image_scan
+
+        with self.assertRaises(UnsupportedImageFormatError):
+            create_image_scan(b"not-an-image", "image/gif", self.user.id, self.db)
+
+        mock_ocr.assert_not_called()
+        mock_detect.assert_not_called()
+        mock_analyze.assert_not_called()
+        self.assertEqual(len(self.db.scalars(select(Scan)).all()), 0)
+
+    @patch("app.services.scan_services.analyze_job_content")
+    @patch("app.services.scan_services.analyze_job_posting")
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    def test_create_image_scan_ocr_failure_prevents_detection_and_persistence(
+        self,
+        mock_ocr,
+        mock_detect,
+        mock_analyze,
+    ):
+        from app.services.image_ocr_service import ImageOCRTimeoutError
+        from app.services.scan_services import create_image_scan
+
+        mock_ocr.side_effect = ImageOCRTimeoutError("Image text extraction timed out.")
+        raw_bytes, mime, _ = self._make_image_bytes("PNG")
+
+        with self.assertRaises(ImageOCRTimeoutError):
+            create_image_scan(raw_bytes, mime, self.user.id, self.db)
+
+        mock_detect.assert_not_called()
+        mock_analyze.assert_not_called()
+        self.assertEqual(len(self.db.scalars(select(Scan)).all()), 0)
+
+    # --- Router-layer tests ---
+
+    @patch("app.services.scan_services.analyze_job_content")
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    def test_post_scan_image_success_for_png_jpeg_webp(self, mock_ocr, mock_analyze):
+        extracted = "Acme Corp is hiring a Backend Engineer. Apply at acme.example/careers."
+        mock_ocr.return_value = extracted
+        mock_analyze.return_value = self._gemini_analysis_ok(risk_score=12)
+
+        for fmt in ("PNG", "JPEG", "WEBP"):
+            with self.subTest(fmt=fmt):
+                raw_bytes, mime, filename = self._make_image_bytes(fmt)
+                res = self.client.post(
+                    "/scan/image",
+                    files={"file": (filename, raw_bytes, mime)},
+                    headers=self.headers,
+                )
+                self.assertEqual(res.status_code, 201)
+                data = res.json()
+                self.assertEqual(data["input_type"], "image")
+                self.assertEqual(data["content"], extracted)
+                self.assertEqual(data["risk_score"], 12)
+                self.assertEqual(data["verdict"], "Low Risk")
+                self.assertEqual(data["analysis_mode"], "ai_assisted")
+                self.assertIn("id", data)
+                self.assertIn("created_at", data)
+                self.assertEqual(data["job_details"]["company_name"], "Acme Corp")
+
+    def test_post_scan_image_missing_file_returns_422(self):
+        res = self.client.post("/scan/image", headers=self.headers)
+        self.assertEqual(res.status_code, 422)
+
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    def test_post_scan_image_invalid_and_unsupported_returns_400(self, mock_ocr):
+        # Unsupported MIME
+        res = self.client.post(
+            "/scan/image",
+            files={"file": ("anim.gif", b"GIF89a123456", "image/gif")},
+            headers=self.headers,
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # Corrupted PNG bytes with valid PNG header
+        res2 = self.client.post(
+            "/scan/image",
+            files={"file": ("bad.png", b"\x89PNG\r\n\x1a\ncorrupted", "image/png")},
+            headers=self.headers,
+        )
+        self.assertEqual(res2.status_code, 400)
+        mock_ocr.assert_not_called()
+
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    @patch("app.services.image_ocr_service.validate_and_sanitize_image")
+    def test_post_scan_image_oversized_upload_returns_413_and_stops_reading(
+        self,
+        mock_validate,
+        mock_ocr,
+    ):
+        from app.core.config import settings as app_settings
+
+        oversized_payload = b"\x89PNG\r\n\x1a\n" + (b"A" * 2048)
+        with patch.object(app_settings, "IMAGE_MAX_BYTES", 1024):
+            res = self.client.post(
+                "/scan/image",
+                files={"file": ("huge.png", oversized_payload, "image/png")},
+                headers=self.headers,
+            )
+
+        self.assertEqual(res.status_code, 413)
+        self.assertIn("maximum allowed upload size", res.json()["detail"].lower())
+        mock_validate.assert_not_called()
+        mock_ocr.assert_not_called()
+
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    def test_post_scan_image_error_mappings_400_504_503_and_no_secret_leak(self, mock_ocr):
+        from app.services.image_ocr_service import (
+            ImageOCRExtractionError,
+            ImageOCRTimeoutError,
+            ImageOCRUnavailableError,
+        )
+
+        raw_bytes, mime, filename = self._make_image_bytes("PNG")
+
+        # Insufficient OCR text -> 400
+        mock_ocr.side_effect = ImageOCRExtractionError(
+            "No sufficient readable text could be extracted from the image."
+        )
+        res_400 = self.client.post(
+            "/scan/image",
+            files={"file": (filename, raw_bytes, mime)},
+            headers=self.headers,
+        )
+        self.assertEqual(res_400.status_code, 400)
+
+        # OCR timeout -> 504 with Retry-After: 30
+        mock_ocr.side_effect = ImageOCRTimeoutError("Image text extraction timed out. Please try again.")
+        res_504 = self.client.post(
+            "/scan/image",
+            files={"file": (filename, raw_bytes, mime)},
+            headers=self.headers,
+        )
+        self.assertEqual(res_504.status_code, 504)
+        self.assertEqual(res_504.headers.get("retry-after"), "30")
+        self.assertNotIn(filename, res_504.text)
+
+        # OCR provider unavailable -> 503 with Retry-After: 30
+        mock_ocr.side_effect = ImageOCRUnavailableError(
+            "Image text extraction service is temporarily unavailable. Please try again later."
+        )
+        res_503 = self.client.post(
+            "/scan/image",
+            files={"file": (filename, raw_bytes, mime)},
+            headers=self.headers,
+        )
+        self.assertEqual(res_503.status_code, 503)
+        self.assertEqual(res_503.headers.get("retry-after"), "30")
+        self.assertNotIn(filename, res_503.text)
+
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    @patch("app.services.image_ocr_service.validate_and_sanitize_image")
+    def test_post_scan_image_unauthenticated_fails_before_validation_and_ocr(
+        self,
+        mock_validate,
+        mock_ocr,
+    ):
+        raw_bytes, mime, filename = self._make_image_bytes("PNG")
+        res = self.client.post(
+            "/scan/image",
+            files={"file": (filename, raw_bytes, mime)},
+        )
+        self.assertEqual(res.status_code, 401)
+        mock_validate.assert_not_called()
+        mock_ocr.assert_not_called()
+
+    @patch("app.services.scan_services.analyze_job_content")
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    @patch("app.services.image_ocr_service.validate_and_sanitize_image")
+    def test_post_scan_image_shares_scan_rate_limit_and_blocks_before_ocr(
+        self,
+        mock_validate,
+        mock_ocr,
+        mock_analyze,
+    ):
+        from app.services.image_ocr_service import SanitizedImage
+
+        raw_bytes, mime, filename = self._make_image_bytes("PNG")
+        mock_validate.return_value = SanitizedImage(
+            data=raw_bytes,
+            mime_type=mime,
+            width=64,
+            height=48,
+            format_name="PNG",
+        )
+        mock_ocr.return_value = "Acme Corp hiring software engineer full time remote."
+        mock_analyze.return_value = self._gemini_analysis_ok(risk_score=10)
+
+        # Exhaust shared scan quota (10 requests)
+        for _ in range(settings.SCAN_RATE_LIMIT_MAX_REQUESTS):
+            ok = self.client.post(
+                "/scan/image",
+                files={"file": (filename, raw_bytes, mime)},
+                headers=self.headers,
+            )
+            self.assertEqual(ok.status_code, 201)
+
+        validate_calls_before = mock_validate.call_count
+        ocr_calls_before = mock_ocr.call_count
+
+        # 11th request must be rate limited (429) before validator or OCR run
+        blocked = self.client.post(
+            "/scan/image",
+            files={"file": (filename, raw_bytes, mime)},
+            headers=self.headers,
+        )
+        self.assertEqual(blocked.status_code, 429)
+        self.assertIn("retry-after", blocked.headers)
+        self.assertEqual(mock_validate.call_count, validate_calls_before)
+        self.assertEqual(mock_ocr.call_count, ocr_calls_before)
+
+    @patch("app.services.scan_services.analyze_job_content")
+    @patch("app.services.image_ocr_service.extract_text_from_image")
+    @patch("app.services.image_ocr_service.validate_and_sanitize_image")
+    def test_post_scan_image_concurrency_admission_and_slot_release(
+        self,
+        mock_validate,
+        mock_ocr,
+        mock_analyze,
+    ):
+        from app.core.rate_limit import scan_admission_control
+        from app.main import app
+        from app.services.image_ocr_service import ImageOCRUnavailableError, SanitizedImage
+
+        raw_bytes, mime, filename = self._make_image_bytes("PNG")
+        mock_validate.return_value = SanitizedImage(
+            data=raw_bytes,
+            mime_type=mime,
+            width=64,
+            height=48,
+            format_name="PNG",
+        )
+        mock_ocr.return_value = "Acme Corp hiring platform engineer full time remote."
+        mock_analyze.return_value = self._gemini_analysis_ok(risk_score=10)
+
+        # 1. Pre-worker cancellation (accept_worker -> False) returns 499 before validator/OCR
+        cancelled_slot = MagicMock()
+        cancelled_slot.accept_worker.return_value = False
+        cancelled_slot.ownership_lost = False
+
+        async def override_cancelled_slot():
+            yield cancelled_slot
+
+        app.dependency_overrides[scan_admission_control] = override_cancelled_slot
+        res_499 = self.client.post(
+            "/scan/image",
+            files={"file": (filename, raw_bytes, mime)},
+            headers=self.headers,
+        )
+        self.assertEqual(res_499.status_code, 499)
+        mock_validate.assert_not_called()
+        mock_ocr.assert_not_called()
+
+        # 2. Active slot is released on success and on OCR failure
+        for should_fail in (False, True):
+            with self.subTest(should_fail=should_fail):
+                slot_mock = MagicMock()
+                slot_mock.accept_worker.return_value = True
+                slot_mock.ownership_lost = False
+
+                async def override_active_slot():
+                    yield slot_mock
+
+                app.dependency_overrides[scan_admission_control] = override_active_slot
+                if should_fail:
+                    mock_ocr.side_effect = ImageOCRUnavailableError("provider unavailable")
+                else:
+                    mock_ocr.side_effect = None
+
+                res = self.client.post(
+                    "/scan/image",
+                    files={"file": (filename, raw_bytes, mime)},
+                    headers=self.headers,
+                )
+                self.assertEqual(res.status_code, 503 if should_fail else 201)
+                slot_mock.accept_worker.assert_called_once()
+                slot_mock.release_from_worker.assert_called_once()
+
+    @patch("app.services.scan_services.analyze_job_content")
+    def test_existing_text_scan_endpoint_regression_unchanged(self, mock_analyze):
+        mock_analyze.return_value = self._gemini_analysis_ok(risk_score=10)
+
+        # Text scan still succeeds with input_type="text"
+        res_text = self.client.post(
+            "/scan/",
+            json={"content": "Hiring Full Stack Engineer at Acme Corp. Apply on our website."},
+            headers=self.headers,
+        )
+        self.assertEqual(res_text.status_code, 201)
+        self.assertEqual(res_text.json()["input_type"], "text")
+
+        # Standalone image filename submitted to POST /scan/ still returns 400
+        res_img_name = self.client.post(
+            "/scan/",
+            json={"content": "job_poster_2026.png"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_img_name.status_code, 400)
 
 
 if __name__ == "__main__":

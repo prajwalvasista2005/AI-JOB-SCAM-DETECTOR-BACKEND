@@ -377,7 +377,74 @@ def create_scan(content: str, user_id: int, db: Session) -> Scan:
         final_url = None
         scannable_text = content
 
-    # Length and whitespace validation for scannable text content
+    return _execute_canonical_scan(
+        scannable_text=scannable_text,
+        input_type=input_type,
+        user_id=user_id,
+        db=db,
+        start_time=start_time,
+        original_url=original_url,
+        final_url=final_url,
+    )
+
+
+def create_image_scan(
+    image_bytes: bytes,
+    declared_mime_type: str,
+    user_id: int,
+    db: Session,
+) -> Scan:
+    """
+    Validates and sanitizes an uploaded image, extracts readable text via OCR,
+    and executes the canonical scan pipeline with input_type=InputType.IMAGE.
+    """
+    start_time = time.perf_counter()
+
+    from app.services.image_ocr_service import (
+        extract_text_from_image,
+        validate_and_sanitize_image,
+    )
+
+    sanitized_image = validate_and_sanitize_image(
+        image_bytes=image_bytes,
+        declared_mime_type=declared_mime_type,
+    )
+    extracted_text = extract_text_from_image(sanitized_image)
+
+    return _execute_canonical_scan(
+        scannable_text=extracted_text,
+        input_type=InputType.IMAGE,
+        user_id=user_id,
+        db=db,
+        start_time=start_time,
+    )
+
+
+def _execute_canonical_scan(
+    scannable_text: str,
+    input_type: InputType,
+    user_id: int,
+    db: Session,
+    *,
+    start_time: float | None = None,
+    original_url: str | None = None,
+    final_url: str | None = None,
+) -> Scan:
+    """
+    Executes the canonical scan pipeline on already-extracted scannable text:
+    invariant checks, 6-stage deterministic detection, Gemini contextual analysis,
+    dual-engine failure protection, cross-engine reconciliation, persistence, and telemetry.
+    """
+    if start_time is None:
+        start_time = time.perf_counter()
+
+    # Shared control-character, length, and whitespace invariants across all input modes
+    if scannable_text and any(
+        unicodedata.category(c) == "Cc" and c not in ("\n", "\r", "\t")
+        for c in scannable_text
+    ):
+        raise ScanValidationError("Content contains invalid control characters")
+
     non_ws_count = sum(1 for c in scannable_text if not c.isspace()) if scannable_text else 0
     if non_ws_count < 10:
         raise ScanValidationError("Content must contain at least 10 non-whitespace characters")
