@@ -93,8 +93,19 @@ class Settings(BaseSettings):
     IMAGE_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MiB
     IMAGE_MAX_PIXELS: int = 25_000_000  # 25 megapixels
     IMAGE_MAX_DIMENSION: int = 8192  # 8192 px max width or height
+    IMAGE_OCR_MIN_TEXT_LENGTH: int = 10
+    IMAGE_OCR_MAX_TEXT_LENGTH: int = 50000
+    IMAGE_OCR_MAX_OUTPUT_TOKENS: int = 4096
 
-    @field_validator("IMAGE_MAX_BYTES", "IMAGE_MAX_PIXELS", "IMAGE_MAX_DIMENSION", mode="before")
+    @field_validator(
+        "IMAGE_MAX_BYTES",
+        "IMAGE_MAX_PIXELS",
+        "IMAGE_MAX_DIMENSION",
+        "IMAGE_OCR_MIN_TEXT_LENGTH",
+        "IMAGE_OCR_MAX_TEXT_LENGTH",
+        "IMAGE_OCR_MAX_OUTPUT_TOKENS",
+        mode="before",
+    )
     @classmethod
     def validate_image_limits(cls, v: Any, info: ValidationInfo) -> int:
         field_name = info.field_name
@@ -113,6 +124,18 @@ class Settings(BaseSettings):
                 raise ValueError(f"{field_name} must be at least 1")
             return v
         raise ValueError(f"{field_name} must be an integer")
+
+    @model_validator(mode="after")
+    def validate_image_ocr_bounds(self) -> "Settings":
+        if self.IMAGE_OCR_MAX_TEXT_LENGTH > 50000:
+            raise ValueError(
+                "IMAGE_OCR_MAX_TEXT_LENGTH cannot exceed 50000 characters"
+            )
+        if self.IMAGE_OCR_MIN_TEXT_LENGTH > self.IMAGE_OCR_MAX_TEXT_LENGTH:
+            raise ValueError(
+                "IMAGE_OCR_MIN_TEXT_LENGTH cannot exceed IMAGE_OCR_MAX_TEXT_LENGTH"
+            )
+        return self
 
     @field_validator("TRUSTED_PROXIES", mode="before")
     @classmethod
