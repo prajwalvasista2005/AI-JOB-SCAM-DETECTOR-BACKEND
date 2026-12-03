@@ -3,7 +3,6 @@ import logging
 import re
 import time
 from typing import Any
-import unicodedata
 from urllib.parse import urlparse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -17,6 +16,14 @@ from app.services.gemini_service import (
     EXTRACTION_FIELDS,
     analyze_job_content,
     parse_extracted_details,
+)
+from app.services.text_normalization import (
+    CANONICAL_MAX_TEXT_LENGTH,
+    CANONICAL_MIN_TEXT_LENGTH,
+    count_non_whitespace,
+    has_disallowed_control_chars,
+    normalize_direct_text,
+    strip_disallowed_control_chars,
 )
 
 logger = logging.getLogger(__name__)
@@ -352,7 +359,7 @@ def create_scan(content: str, user_id: int, db: Session) -> Scan:
     start_time = time.perf_counter()
 
     # Control character validation
-    if any(unicodedata.category(c) == "Cc" and c not in ("\n", "\r", "\t") for c in content):
+    if has_disallowed_control_chars(content):
         raise ScanValidationError("Content contains invalid control characters")
 
     # Detect and handle input modes
@@ -367,15 +374,12 @@ def create_scan(content: str, user_id: int, db: Session) -> Scan:
 
         original_url = content.strip()
         scannable_text, final_url = fetch_job_url(original_url)
-        # Sanitize fetched text: strip null bytes and inappropriate control characters
-        scannable_text = "".join(
-            c for c in scannable_text
-            if not (unicodedata.category(c) == "Cc" and c not in ("\n", "\r", "\t"))
-        )
+        # Defense-in-depth sanitization of fetched text
+        scannable_text = strip_disallowed_control_chars(scannable_text)
     else:
         original_url = None
         final_url = None
-        scannable_text = content
+        scannable_text = normalize_direct_text(content, apply_nfc=False)
 
     return _execute_canonical_scan(
         scannable_text=scannable_text,
@@ -439,17 +443,18 @@ def _execute_canonical_scan(
         start_time = time.perf_counter()
 
     # Shared control-character, length, and whitespace invariants across all input modes
-    if scannable_text and any(
-        unicodedata.category(c) == "Cc" and c not in ("\n", "\r", "\t")
-        for c in scannable_text
-    ):
+    if scannable_text and has_disallowed_control_chars(scannable_text):
         raise ScanValidationError("Content contains invalid control characters")
 
-    non_ws_count = sum(1 for c in scannable_text if not c.isspace()) if scannable_text else 0
-    if non_ws_count < 10:
-        raise ScanValidationError("Content must contain at least 10 non-whitespace characters")
-    if len(scannable_text) > 50000:
-        raise ScanValidationError("Content exceeds maximum length of 50000 characters")
+    non_ws_count = count_non_whitespace(scannable_text) if scannable_text else 0
+    if non_ws_count < CANONICAL_MIN_TEXT_LENGTH:
+        raise ScanValidationError(
+            f"Content must contain at least {CANONICAL_MIN_TEXT_LENGTH} non-whitespace characters"
+        )
+    if len(scannable_text) > CANONICAL_MAX_TEXT_LENGTH:
+        raise ScanValidationError(
+            f"Content exceeds maximum length of {CANONICAL_MAX_TEXT_LENGTH} characters"
+        )
 
     # Phase 3 Deterministic Detection Engine (synchronous, ~35ms)
     detection_result: DetectionResult | None = None
@@ -526,6 +531,7 @@ def _execute_canonical_scan(
             level=logging.CRITICAL,
             payload={
                 "event": "scan_dual_engine_failure",
+                "input_type": input_type.value,
                 "phase3_error_type": type(phase3_error).__name__ if phase3_error else "UnknownError",
                 "gemini_error_type": type(gemini_error).__name__ if gemini_error else "UnknownError",
                 "scan_service_duration_ms": round((time.perf_counter() - start_time) * 1000),
@@ -545,6 +551,7 @@ def _execute_canonical_scan(
                 level=logging.WARNING,
                 payload={
                     "event": "scan_engine_degraded",
+                    "input_type": input_type.value,
                     "fallback_mode": AnalysisMode.AI_ASSISTED.value,
                     "failed_engine": "phase3",
                     "error_type": type(phase3_error).__name__ if phase3_error else "UnknownError",
@@ -565,6 +572,7 @@ def _execute_canonical_scan(
             level=logging.WARNING,
             payload={
                 "event": "scan_engine_degraded",
+                "input_type": input_type.value,
                 "fallback_mode": AnalysisMode.RULES_ONLY.value,
                 "failed_engine": "gemini",
                 "error_type": type(gemini_error).__name__ if gemini_error else "UnknownError",

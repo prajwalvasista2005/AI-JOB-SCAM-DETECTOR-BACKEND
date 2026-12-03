@@ -137,6 +137,42 @@ class Settings(BaseSettings):
             )
         return self
 
+    @field_validator(
+        "URL_FETCH_MIN_TEXT_LENGTH",
+        "URL_FETCH_MAX_TEXT_LENGTH",
+        mode="before",
+    )
+    @classmethod
+    def validate_url_text_limits(cls, v: Any, info: ValidationInfo) -> int:
+        field_name = info.field_name
+        if isinstance(v, bool):
+            raise ValueError(f"{field_name} must be an integer, not a boolean")
+        if isinstance(v, str):
+            try:
+                int_val = int(v.strip())
+            except ValueError:
+                raise ValueError(f"{field_name} must be an integer")
+            if int_val < 1:
+                raise ValueError(f"{field_name} must be at least 1")
+            return int_val
+        if isinstance(v, int):
+            if v < 1:
+                raise ValueError(f"{field_name} must be at least 1")
+            return v
+        raise ValueError(f"{field_name} must be an integer")
+
+    @model_validator(mode="after")
+    def validate_url_text_bounds(self) -> "Settings":
+        if self.URL_FETCH_MAX_TEXT_LENGTH > 50000:
+            raise ValueError(
+                "URL_FETCH_MAX_TEXT_LENGTH cannot exceed 50000 characters"
+            )
+        if self.URL_FETCH_MIN_TEXT_LENGTH > self.URL_FETCH_MAX_TEXT_LENGTH:
+            raise ValueError(
+                "URL_FETCH_MIN_TEXT_LENGTH cannot exceed URL_FETCH_MAX_TEXT_LENGTH"
+            )
+        return self
+
     @field_validator("TRUSTED_PROXIES", mode="before")
     @classmethod
     def parse_and_validate_trusted_proxies(cls, v: Any) -> list[str]:

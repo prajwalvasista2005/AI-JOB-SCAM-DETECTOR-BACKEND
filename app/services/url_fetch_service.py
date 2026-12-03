@@ -14,6 +14,10 @@ import httpx
 
 from app.core.config import settings
 from app.services.scan_services import ScanValidationError
+from app.services.text_normalization import (
+    normalize_extracted_text,
+    strip_disallowed_control_chars,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -300,16 +304,12 @@ def extract_readable_text(
             except Exception:
                 text_content = raw_bytes.decode("utf-8", errors="replace")
 
-    # M-2: Sanitize control characters (strip null bytes and non-whitespace Cc category characters)
-    text_content = "".join(
-        c for c in text_content
-        if not (unicodedata.category(c) == "Cc" and c not in ("\n", "\r", "\t"))
-    )
+    # M-2: Sanitize control characters before HTML parsing (strip null bytes and non-whitespace Cc)
+    text_content = strip_disallowed_control_chars(text_content)
 
     content_type_lower = content_type.lower()
     if "text/plain" in content_type_lower:
-        lines = [line.strip() for line in text_content.splitlines()]
-        extracted = "\n".join(line for line in lines if line)
+        extracted = text_content
     else:
         extractor = JobHTMLTextExtractor()
         try:
@@ -318,24 +318,25 @@ def extract_readable_text(
         except Exception as exc:
             raise URLExtractionError(f"Failed to parse HTML content: {exc}") from exc
 
-    # Final sanitization pass on extracted text
-    extracted = "".join(
-        c for c in extracted
-        if not (unicodedata.category(c) == "Cc" and c not in ("\n", "\r", "\t"))
+    unusable_message = (
+        "The webpage did not contain readable job posting text (it may be blank, gated behind a login/bot check, or require JavaScript to render). Please copy and paste the job description text directly."
+    )
+    normalized = normalize_extracted_text(
+        extracted,
+        min_text_length=settings.URL_FETCH_MIN_TEXT_LENGTH,
+        max_text_length=settings.URL_FETCH_MAX_TEXT_LENGTH,
+        preserve_paragraphs=False,
+        apply_nfc=True,
+        error_cls=URLExtractionError,
+        error_message=unusable_message,
+        truncation_logger=logger,
+        source_label="URL",
     )
 
-    # Enforce minimum readable text requirement
-    non_ws_count = sum(1 for c in extracted if not c.isspace())
-    if non_ws_count < settings.URL_FETCH_MIN_TEXT_LENGTH or _is_unusable_page_text(extracted):
-        raise URLExtractionError(
-            "The webpage did not contain readable job posting text (it may be blank, gated behind a login/bot check, or require JavaScript to render). Please copy and paste the job description text directly."
-        )
+    if _is_unusable_page_text(normalized):
+        raise URLExtractionError(unusable_message)
 
-    # Cap text length
-    if len(extracted) > settings.URL_FETCH_MAX_TEXT_LENGTH:
-        extracted = extracted[:settings.URL_FETCH_MAX_TEXT_LENGTH]
-
-    return extracted
+    return normalized
 
 
 class DeadlineNetworkStream(httpcore.NetworkStream):

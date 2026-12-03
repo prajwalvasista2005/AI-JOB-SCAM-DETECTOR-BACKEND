@@ -1,8 +1,14 @@
 from datetime import datetime
 from enum import Enum
 from typing import Any
-import unicodedata
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.services.text_normalization import (
+    CANONICAL_MAX_TEXT_LENGTH,
+    CANONICAL_MIN_TEXT_LENGTH,
+    count_non_whitespace,
+    has_disallowed_control_chars,
+)
 
 
 class InputType(str, Enum):
@@ -25,26 +31,27 @@ class Verdict(str, Enum):
 
 class ScanRequest(BaseModel):
     content: str = Field(
-        min_length=10,
-        max_length=50000
+        min_length=CANONICAL_MIN_TEXT_LENGTH,
+        max_length=CANONICAL_MAX_TEXT_LENGTH,
     )
 
     @field_validator("content")
     @classmethod
     def validate_content_not_whitespace(cls, v: str) -> str:
-        non_whitespace_count = sum(1 for c in v if not c.isspace())
+        non_whitespace_count = count_non_whitespace(v)
         if non_whitespace_count == 0:
             raise ValueError("Content cannot be empty or whitespace only")
-        if non_whitespace_count < 10:
-            raise ValueError("Content must contain at least 10 non-whitespace characters")
+        if non_whitespace_count < CANONICAL_MIN_TEXT_LENGTH:
+            raise ValueError(
+                f"Content must contain at least {CANONICAL_MIN_TEXT_LENGTH} non-whitespace characters"
+            )
         return v
 
     @field_validator("content")
     @classmethod
     def validate_control_characters(cls, v: str) -> str:
-        for char in v:
-            if unicodedata.category(char) == "Cc" and char not in ("\n", "\r", "\t"):
-                raise ValueError("Content contains invalid control characters")
+        if has_disallowed_control_chars(v):
+            raise ValueError("Content contains invalid control characters")
         return v
 
 

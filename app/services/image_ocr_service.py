@@ -2,10 +2,8 @@ from dataclasses import dataclass
 import io
 import json
 import logging
-import re
 import threading
 from typing import Any
-import unicodedata
 import warnings
 
 from google.genai import errors as genai_errors
@@ -17,6 +15,12 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from app.core.config import settings
 from app.services.gemini_service import get_gemini_client
 from app.services.scan_services import ScanValidationError
+from app.services.text_normalization import (
+    CANONICAL_MAX_TEXT_LENGTH,
+    normalize_extracted_text,
+    validate_positive_int,
+    validate_text_length_bounds,
+)
 
 logger = logging.getLogger(__name__)
 _WARNINGS_FILTER_LOCK = threading.Lock()
@@ -94,8 +98,7 @@ OCR_USER_PROMPT: str = (
     "according to your system instructions. Return only the required JSON object."
 )
 
-_EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
-_OCR_MAX_ALLOWED_TEXT_LENGTH = 50000
+_OCR_MAX_ALLOWED_TEXT_LENGTH = CANONICAL_MAX_TEXT_LENGTH
 _TRUNCATED_FINISH_REASONS: frozenset[str] = frozenset({"MAX_TOKENS", "CONTINUATION"})
 _ACCEPTABLE_FINISH_REASONS: frozenset[str] = frozenset({"STOP"})
 
@@ -339,11 +342,7 @@ def validate_and_sanitize_image(
 
 def _validate_positive_int(name: str, value: Any) -> int:
     """Validates that a runtime integer parameter is a non-boolean int >= 1."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an integer")
-    if value < 1:
-        raise ValueError(f"{name} must be at least 1")
-    return value
+    return validate_positive_int(name, value)
 
 
 def _validate_ocr_text_bounds(
@@ -351,15 +350,11 @@ def _validate_ocr_text_bounds(
     max_text_length: Any,
 ) -> tuple[int, int]:
     """Validates OCR min/max text length bounds against scan-pipeline invariants."""
-    validated_min = _validate_positive_int("min_text_length", min_text_length)
-    validated_max = _validate_positive_int("max_text_length", max_text_length)
-    if validated_max > _OCR_MAX_ALLOWED_TEXT_LENGTH:
-        raise ValueError(
-            f"max_text_length cannot exceed {_OCR_MAX_ALLOWED_TEXT_LENGTH} characters"
-        )
-    if validated_min > validated_max:
-        raise ValueError("min_text_length cannot exceed max_text_length")
-    return validated_min, validated_max
+    return validate_text_length_bounds(
+        min_text_length,
+        max_text_length,
+        max_allowed=_OCR_MAX_ALLOWED_TEXT_LENGTH,
+    )
 
 
 def _normalize_finish_reason(reason: Any) -> str | None:
@@ -489,13 +484,8 @@ def _normalize_ocr_text(
     max_text_length: int | None = None,
 ) -> str:
     """
-    Normalizes OCR-transcribed text for safe downstream scanning:
-    - Validates min/max length bounds
-    - Normalizes CRLF/CR line endings to LF
-    - Strips disallowed Unicode control characters (preserving \\n, \\r, \\t)
-    - Trims outer horizontal whitespace per line while preserving paragraph structure
-    - Truncates safely to max_text_length (capped at 50000 characters)
-    - Enforces minimum non-whitespace character threshold
+    Normalizes OCR-transcribed text for safe downstream scanning via the shared
+    extracted-text normalizer (paragraph-preserving, NFC-enabled).
     """
     min_text_length = (
         settings.IMAGE_OCR_MIN_TEXT_LENGTH if min_text_length is None else min_text_length
@@ -503,40 +493,20 @@ def _normalize_ocr_text(
     max_text_length = (
         settings.IMAGE_OCR_MAX_TEXT_LENGTH if max_text_length is None else max_text_length
     )
-    validated_min, validated_max = _validate_ocr_text_bounds(
-        min_text_length,
-        max_text_length,
-    )
-
-    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-
-    normalized = "".join(
-        c
-        for c in normalized
-        if not (unicodedata.category(c) == "Cc" and c not in ("\n", "\r", "\t"))
-    )
-
-    lines = [line.strip(" \t") for line in normalized.split("\n")]
-    normalized = "\n".join(lines).strip()
-    normalized = _EXCESS_NEWLINES_RE.sub("\n\n", normalized)
-
-    if len(normalized) > validated_max:
-        original_len = len(normalized)
-        normalized = normalized[:validated_max].rstrip()
-        logger.warning(
-            "Image OCR extracted text exceeded limit (%d chars > %d); truncated safely.",
-            original_len,
-            validated_max,
-        )
-
-    non_ws_count = sum(1 for c in normalized if not c.isspace())
-    if non_ws_count < validated_min:
-        raise ImageOCRExtractionError(
+    return normalize_extracted_text(
+        raw_text,
+        min_text_length=min_text_length,
+        max_text_length=max_text_length,
+        preserve_paragraphs=True,
+        apply_nfc=True,
+        error_cls=ImageOCRExtractionError,
+        error_message=(
             "No sufficient readable text could be extracted from the image. "
             "Please upload a clearer image or paste the job posting text directly."
-        )
-
-    return normalized
+        ),
+        truncation_logger=logger,
+        source_label="Image OCR",
+    )
 
 
 def extract_text_from_image(
